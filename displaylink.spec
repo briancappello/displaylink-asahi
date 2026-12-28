@@ -1,6 +1,6 @@
 %{!?_daemon_version:%global _daemon_version 6.4.0-22}
 %{!?_version:%global _version 1.15.1}
-%{!?_release:%global _release 2}
+%{!?_release:%global _release 3}
 
 # Disable RPATH since DisplayLinkManager contains this.
 # Fedora 35 enforces this check and will stop rpmbuild from
@@ -175,7 +175,7 @@ chmod +x %{buildroot}%{_prefix}/lib/systemd/system-sleep/displaylink.sh
 bash %{SOURCE8} udev-installer.sh > %{buildroot}%{_libexecdir}/%{name}/udev.sh
 pushd %{buildroot}%{_libexecdir}/%{name}
 chmod +x udev.sh
-patch -p1 < %{PATCH0}
+patch --no-backup-if-mismatch -p1 < %{PATCH0}
 popd
 
 %post
@@ -282,6 +282,15 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
+* Sun Dec 27 2026 Brian Cappello <briancappello@gmail.com> 1.15.1-3
+- Rebase Asahi sleep/resume fixes onto upstream 6.4.0-22 / evdi 1.15.1-2:
+  - Keep custom systemd-sleep hook (direct systemctl stop/start + udev trigger
+    with /run/displaylink-suspending guard instead of PmMessagesPort IPC)
+  - Keep DefaultDependencies=no and KillSignal=SIGKILL in displaylink-driver.service
+  - Keep /run/displaylink-suspending guard in udev.sh stop_service(), deferring
+    to upstream displaylink-udev-script.patch for exit/find fixes
+  - Drop fix-arm64-build.patch and el9-support-update.patch (now upstream)
+
 * Thu Oct 15 2026 Michael L. Young <elgueromexicano@gmail.com> 1.15.1-2
 - Update to DisplayLink package 6.4
 - Update udev rules to match upstream
