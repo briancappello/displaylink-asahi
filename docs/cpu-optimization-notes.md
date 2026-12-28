@@ -81,10 +81,22 @@ Crucial insight from disassembling `DisplayLinkManager` (`0x24924b` and `0x254d2
 - Runtime sysfs toggles (no module reload required for A/B testing):
   - `/sys/module/evdi/parameters/diff_tiles` (`Y`/`N`, default `Y`)
   - `/sys/module/evdi/parameters/force_clflush` (`Y`/`N`, default `N`)
+  - `/sys/module/evdi/parameters/asahi_cached_vmap` (`Y`/`N`, default `Y`, `CONFIG_ARM64`)
+
+### Fix 5: Cached `PAGE_KERNEL` `vmap` for Coherent Apple Silicon `asahi` PRIME DMA-BUFs (`asahi_cached_vmap=1`, aarch64)
+- On Fedora Asahi Linux, KWin exports AGX GPU scanout buffers (`owner=asahi`) into `evdi` via PRIME DMA-BUF. Upstream `evdi_gem_vmap()` routed `asahi` through `dma_buf_vmap_unlocked()` → `drm_gem_shmem` with `map_wc=1` (`pgprot_writecombine` = `MT_NORMAL_NC` non-cacheable on ARM64), slowing CPU reads to **~1.2 GB/s (~26 ms/frame)** vs **14.75–19.84 GB/s (1.7–2.25 ms/frame)** on cached M2 RAM.
+- Because Apple Silicon AGX GPUs share the hardware-coherent fabric/SLC (`dma-coherent`, read-only on `evdi`'s side), treating `"asahi"` like `"amdgpu"` in `evdi_drm_gem_object_use_import_attach()` maps the existing `obj->pages` via `vmap(obj->pages, page_count, 0, PAGE_KERNEL)`.
+- Added `bool vmap_from_import_attach` on `struct evdi_gem_object` so `evdi_gem_vunmap()` always matches how `evdi_gem_vmap()` mapped the BO even if `asahi_cached_vmap` is toggled at runtime.
+
+### Fix 6: Cursor-Safe Tile Diffing When `cursor_events_enabled=false` (x86_64 + aarch64)
+- Empirical kprobe profiling (`scripts/diag-evdi-copy.sh`) on dual-4K DL-6xxx revealed that `DisplayLinkManager` leaves `cursor_events_enabled=false` on `card0` (Monitor 1) while enabling it on `card3` (Monitor 2), causing Monitor 1 to bypass `copy_primary_pixels_diff_tiles()` completely (`29.7 ms/frame` vs `2.65 ms/frame`).
+- Removed the `cursor_events_enabled` gate on `evdi_diff_tiles` and added atomic cursor overlay tracking (`evdi_blend_cursor_and_rect()` under `evdi_cursor_lock()`): when `!cursor_events_enabled`, any active software cursor is blended atomically right after the band-streaming primary copy, only the 1–4 tiles previously touched by a cursor on that `ubuf` slot are forced to re-copy clean primary pixels on reuse, and both old and new cursor rects are included in `dirty_masks` before `evdi_emit_dirty_rects()`.
 
 ---
 
-## 4. Live A/B Results (x86_64 — Measured on Linux `7.4.0-6-cachyos`)
+## 4. Live A/B Results
+
+### 4.1 x86_64 (Intel Meteor Lake — Measured on Linux `7.4.0-6-cachyos`)
 
 Verified live after reboot (`srcversion=5AB19F4ED1FC22AA88E41F6`, `diff_tiles=Y`, `force_clflush=N`) with `sudo ./scripts/profile-evdi.sh --ab` and `sudo ./scripts/profile-evdi.sh`:
 
@@ -108,6 +120,33 @@ Verified live after reboot (`srcversion=5AB19F4ED1FC22AA88E41F6`, `diff_tiles=Y`
 
 ### Key Empirical Learning About `DisplayLinkManager` `SourceEngine_00`
 In the live A/B test at ~5.5 fps (`10–12 vol_cs/s`), `SourceEngine_00` remained steady at **2.8% → 2.8% → 3.0%** across all three configs (still spending its samples in `0x24924b`/`0x249251`). This proves empirically that when a frame has `>= 1` dirty rect, closed-source `DisplayLinkManager` still runs its full-screen SSE2 `ubuf_new` vs `ubuf_old` diff pass regardless of how narrow `cmd->rects` is. Even so, `diff_tiles=1` cuts `ThreadedDevice_` kernel CPU **in half again** over Phase 1 (`2.16 ms → 1.17 ms` per `vol_cs`) by eliminating unchanged `copy_to_user()` traffic, and allows `DisplayLinkManager` to skip frames entirely whenever `num_rects == 0`.
+
+### 4.2 aarch64 (Apple Silicon M2 — Measured on Fedora Asahi Linux `7.3.10-901.fairydust.fc45.aarch64+16k`)
+
+**Host:** Apple M2 MacBook Air (`Blizzard-M2` 4E + `Avalanche-M2` 4P, `PAGE_SIZE=16384`), Linux `7.3.10-901.fairydust.fc45.aarch64+16k`, KDE Plasma `kwin_wayland`, `displaylink 6.4.0-22` / `evdi 1.15.1`, DL-6xxx USB 3.2 dual-4K adapter (`17e9:6000`) driving two `3840x2160@30` displays (`card0-DVI-I-1` + `card3-DVI-I-2`).
+
+#### ARM64 Binary & Architecture Findings
+- Disassembly of `/usr/libexec/displaylink/DisplayLinkManager` (`6.4.0-22` `aarch64-linux-gnu`) confirmed:
+  - `evdi_grab_pixels` call site (`0x15aeac–0x15aeb8`) immediately checks `cmp w0, #0x0; b.le 15afe8`, cleanly handling `cmd->num_rects == 0`.
+  - `SourceEngine_00` hotspot (`0x155e90–0x155eec`) is the exact ARM64 NEON twin of x86_64's `movdqa`+`psubd` diff loop (`ldr q0` / `ldr q2` / `sub v0.4s, v0.4s, v2.4s` / `orr v1.16b`).
+- Microbenchmark of `evdi_hash_row_chunk` on cached 4K RAM: **2.25 ms/frame (`14.75 GB/s`)** on Blizzard E-core (`cpu0`) and **1.67 ms/frame (`19.84 GB/s`)** on Avalanche P-core (`cpu4`).
+- `scripts/diag-evdi-copy.sh` exposed two Asahi/dual-4K-specific issues (fixed in Fixes 5 & 6 above):
+  1. `card0` imported `owner=asahi` PRIME DMA-BUFs mapped `MT_NORMAL_NC` (`26.88 ms` avg vs `2.60 ms` on `card3`'s local `PAGE_KERNEL` dumb buffer).
+  2. `DisplayLinkManager` left `cursor_events_enabled=false` (`cur_ev=0`) on `card0`, bypassing `diff_tiles` until Fix 6 (`29.68 ms` → `2.97 ms` avg).
+
+#### Live Kernel Path Comparison (Dual 4K@30Hz Active)
+
+| Configuration | `ThreadedDevice_` `sys%` | `vol_cs/s` | Effective FPS | Kernel CPU per `vol_cs` | `copy_primary_pixels` Latency (`diag`) | Speedup vs. Stock |
+|---|---:|---:|---:|---:|---:|---:|
+| **Stock `evdi 1.15.1-3`** (single 4K active) | 39.4% | 38.6 | ~19 fps (1 display) | **10.21 ms** (~20.4 ms/frame) | — | 1.0× |
+| **Patched `1.15.1-6` (`diff_tiles=0`)** (dual 4K) | **46.6% + 46.4%** (`93.6%` total sys) | 34.2 + 33.8 | ~34 fps (~17 fps/display) | **13.63–13.73 ms** (~27.4 ms/frame) | ~29.7 ms (`cur_ev=0` fallback) | — |
+| **Patched `1.15.1-6` (`diff_tiles=1, asahi_cached_vmap=1`)** (dual 4K) | **7.0% + 6.6%** (`14.8%` total sys) | 60.2 + 59.6 | **59.0 fps (29.3 + 29.7 fps — full 30Hz on both!)** | **1.11–1.16 ms** (~2.3 ms/frame) | **2.97 ms** (`card0`, `asahi`) / **2.65 ms** (`card3`, `local`) | **~9.0×–11.8×** |
+
+#### Pre-Patch vs. Post-Patch `perf` Verification (Blizzard E-core / Avalanche P-core)
+- **`__arch_copy_to_user`**: **59.25% (Blizzard) / 40.86% (Avalanche) → `< 0.5%`** (disappeared from both PMU clusters).
+- **`find_vmap_area`**: **1.56% / 1.68% → `0.00%`** (eliminated).
+- **`evdi_hash_row_chunk`**: **11.08% (Blizzard) / 8.01% (Avalanche)** across **both 4K displays at full 59.0 fps** (~1.96 GB/s hashed).
+- Remaining **84.6%** of Blizzard cycles are purely closed-source `DisplayLinkManager` `SourceEngine_00` (`0x155e90` NEON diff loop), which rose from `25%×2 → 44%×2` solely because `evdi` stopped throttling dual-4K frame rate at 17 fps and unlocked full 30 fps on both displays. Total `evdi.ko` kernel CPU fell **6.3×** (`93.6% → 14.8%`) while delivering **1.74×** higher frame rate.
 
 ---
 
