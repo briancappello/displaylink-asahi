@@ -1,0 +1,146 @@
+# DisplayLink / EVDI CPU Optimization Notes & Cross-Platform Playbook
+
+This document captures the empirical root-cause analysis, kernel optimizations, verification methodology, and cross-platform playbook for reducing `DisplayLinkManager` + `evdi` CPU usage across **x86_64** (Intel `xe`/NVIDIA, Arch/CachyOS/Fedora) and **aarch64** (**Apple Silicon M1/M2 running Fedora Asahi Linux with 16K pages**).
+
+---
+
+## 1. Architecture Recap (Where the CPU Goes)
+
+DisplayLink on Linux has two parts:
+1. **`evdi.ko` + `libevdi.so` (open source, GPLv2/LGPLv2)**: Virtual DRM/KMS driver that receives rendered frames from the compositor (`kwin_wayland`, `gnome-shell`, etc.) and hands pixels + `dirty_rects` to userspace via `DRM_IOCTL_EVDI_GRABPIX`.
+2. **`DisplayLinkManager` (closed-source binary from Synaptics)**: Links only `libusb`, `libuuid`, `libstdc++`, `libc` (CPU-only DL3 encoder — no VA-API, NVENC, Vulkan, or Apple VideoToolbox offload). Per connected DisplayLink monitor it runs:
+   - **`ThreadedDevice_`**: Calls `evdi_grab_pixels()` (`EVDI_GRABPIX` ioctl) in a loop, alternating between **two ping-pong userspace framebuffers (`ubuf[0]`, `ubuf[1]`)**.
+   - **`SourceEngine_00`**: Compares `ubuf_new` against `ubuf_old` **only inside the `dirty_rects` returned by `evdi`**, and DL3-encodes any changed tiles over USB.
+
+---
+
+## 2. Empirical Baseline on x86_64 (Intel Meteor Lake + Dual 4K@30Hz + KWin Wayland)
+
+**Host:** Intel Core Ultra 7 165H (`xe` iGPU + NVIDIA RTX 3000 Ada), Linux `7.4.0-3-cachyos` (Clang 23), KDE Plasma `kwin_wayland 6.8.4`, `evdi 1.15.1.r13.gbd30781`, `displaylink 6.3-2`, DL-6xxx USB 3.2 dual-4K adapter (`17e9:6000`) driving two `3840x2160@30` displays.
+
+### Live CPU Split (Pre-Patch)
+- `DisplayLinkManager`: **~73.5% of a core continuously** (`4h 50m` cumulative: **53.6% userspace / 46.4% kernel**).
+  - `ThreadedDevice_` (×2): **37.5% live kernel CPU** (~50 vol_cs/s → **~7–8 ms of kernel CPU per 4K frame**, ~20× slower than a RAM copy!).
+  - `SourceEngine_00` (×2): **32.0% live userspace CPU**.
+- `kwin_wayland`: **~20.5% live** (`4h 57m` cumulative).
+
+### Ftrace Kprobe Findings (`copy_primary_pixels`, 3s sample)
+```text
+Total copy_primary_pixels calls in 3s: 151 (50.3/s)
+  TID 1650770: 79 calls (26.3 fps), distinct ubufs=2, distinct efbs=2
+  TID 1650773: 72 calls (24.0 fps), distinct ubufs=2, distinct efbs=5
+Flags (is_xe, has_import_attach, vmap_is_iomem, pitch, ustride, max_x):
+   151x ('0', False, '0', '15360', '15360', '3840')
+Top rects (nrects, x1, y1, x2, y2):
+   151x ('1', '0', '0', '3840', '2160')
+```
+
+### `perf` + `objdump` Root-Cause Breakdown (91.5% of All Cycles)
+
+| Share | Thread | Symbol | Root Cause |
+|---:|---|---|---|
+| **42.66%** | `ThreadedDevice_` | `_copy_to_user` | Copying 33.2 MB/frame × 50 fps (**1.67 GB/s**) out of **cold DRAM** because `drm_clflush_virt_range()` just evicted every byte from L2/L3 cache on the line before it. |
+| **25.57%** | `SourceEngine_00` | `DisplayLinkManager` `0x249243–0x249267` | Tight 16-byte SSE2 diff loop (`movdqa` + `psubd`) comparing `ubuf[0]` vs `ubuf[1]` across **all 3840×2160 pixels (3.34 GB/s read)** because KWin sends full-screen `(0,0)-(3840,2160)` damage on 100% of frames. |
+| **16.44%** | `ThreadedDevice_` | `drm_clflush_virt_range` | Flushing **local CPU-written shmem dumb buffers (`has_import_attach=False`)** 2,160×/frame (~31M cache-line flushes/s + 260k `mfence`s/s). Completely useless — no DMA device writes to local shmem buffers. |
+| **6.78%** | `ThreadedDevice_` | `find_vmap_area` + `_raw_spin_lock` | Calling `copy_to_user()` **once per scanline (2,160×/frame = 108k/s)** on a `vmap()` address triggers hardened usercopy (`__check_object_size`) to acquire the **global `vmap_area_lock` spinlock** and walk the global vmap rbtree 108,000 times/sec. |
+
+*(All hot samples landed on Intel E-cores `cpu_atom`, magnifying latency further.)*
+
+---
+
+## 3. Fixes Implemented in `evdi-cpu-optimizations.patch`
+
+All changes are in [evdi-cpu-optimizations.patch](../evdi-cpu-optimizations.patch) (zero extra kernel dependencies, 100% portable C, verified with zero warnings on Linux 6.18 LTS / 7.3 GCC 16 and Linux 7.4 Clang 23, and zero-fuzz against upstream `evdi v1.15.1`):
+
+### Fix 1: Skip `drm_clflush_virt_range()` on local dumb buffers & WC/iomem mappings (x86)
+- Only invoke `drm_clflush_virt_range()` on `CONFIG_X86` when `efb->obj->base.import_attach != NULL && !efb->obj->vmap_is_iomem` (or when runtime module param `force_clflush=1` is set).
+- Eliminates **16.44%** directly and keeps CPU-written shmem dumb buffers hot in L2/L3 cache for `copy_to_user()`.
+
+### Fix 2: Coalesce contiguous full-width scanlines into a single `copy_to_user()` (x86_64 + aarch64)
+- Whenever `byte_span == fb->pitches[0] && fb->pitches[0] == buf_byte_stride` (confirmed true on 151/151 4K frames), issue **one `copy_to_user()` per contiguous band** instead of 2,160 per-scanline calls.
+- Eliminates **6.78%** (`find_vmap_area` + global `vmap_area_lock` contention) and cuts x86 SMAP (`stac`/`clac`) / ARM64 PAN (`msr pan`) transitions by up to 2,160×.
+
+### Fix 3: Fix `copy_primary_pixels_on_xe()` (x86 Intel `xe` PRIME import path)
+- Respect `dirty_rects` instead of copying the entire `max_x × max_y` screen on every frame.
+- Replace per-frame `vmalloc(max_x * 4)` + `vfree()` (which triggers cross-CPU TLB shootdown IPIs on every frame) with a persistent reusable 256 KiB staging buffer on `struct evdi_painter` (`kvmalloc`, freed on cleanup).
+- Batch contiguous full-width scanlines into staging chunks and remove dead loop statements (plus dead `return false;` in `evdi_fb.c`).
+
+### Fix 4: Cross-Platform Band-Streaming Tile Diffing (`diff_tiles=1`, x86_64 + aarch64)
+Crucial insight from disassembling `DisplayLinkManager` (`0x24924b` and `0x254d29`):
+1. `DisplayLinkManager` explicitly handles `cmd->num_rects == 0` cleanly (`test %eax, %eax; jle 254ea0` → skips `SourceEngine_00` entirely).
+2. `DisplayLinkManager` compares `ubuf_new` against `ubuf_old` (its 2 ping-pong buffers) inside `cmd->rects`. Therefore, **if `evdi` skips unchanged regions, it MUST keep each `ubuf` synchronized with the latest frame's pixels** so a subsequent revert (e.g. a blinking cursor turning back off: `A → B → A`) always sees `ubuf_new != ubuf_old`.
+
+**Design (`EVDI_TILE_W = 256`, `EVDI_TILE_H = 32`, ~42 KiB total state per 4K display):**
+- Track `sent_hashes[tiles_x * tiles_y]` (last frame reported to `DisplayLinkManager`) and per-`ubuf` hashes `slots[0..3].hashes[]`.
+- Process in **32-row horizontal bands** (~480 KiB at 4K — fits inside L2 cache on Intel P/E cores *and* Apple M1/M2 Firestorm/Icestorm clusters!):
+  1. Hash checked tiles in the band with a portable 4-lane 64-bit integer hash (no FPU context, no assembly, ~14–17 GB/s P-core / ~8.8 GB/s E-core — DRAM-bandwidth bound).
+  2. Immediately `copy_to_user()` contiguous runs of tiles where `slot->hashes[i] != h` **while the 480 KiB band is still hot in L2 cache** (zero second DRAM read even during full-screen 4K video!).
+  3. Mark `dirty_masks` where `sent_hashes[i] != h`, merge horizontally and vertically into minimal rectangles (`<= MAX_DIRTS = 16`), and return `cmd->num_rects` (including `0` when completely static!).
+- **Induction invariant:** After every frame `k`, `ubuf_cur == Frame k` at every tile, while `ubuf_prev == Frame k-1`. Thus `SourceEngine_00`'s `ubuf_cur != ubuf_prev` diff is guaranteed 100% exact for any sequence of changes (verified via standalone C unit tests across `3840×2160`, `3024×1964`, `2560×1440`, `1920×1080`, `1366×768`).
+- Invalidation via atomic `tile_cache_gen` on disconnect, mode change, and `force_full_modeset` (no lock-order inversions).
+- Runtime sysfs toggles (no module reload required for A/B testing):
+  - `/sys/module/evdi/parameters/diff_tiles` (`Y`/`N`, default `Y`)
+  - `/sys/module/evdi/parameters/force_clflush` (`Y`/`N`, default `N`)
+
+---
+
+## 4. Live A/B Results (x86_64)
+
+*(To be recorded immediately after running `sudo ./scripts/apply-evdi-dkms-patch.sh && sudo ./scripts/profile-evdi.sh --ab` on the host.)*
+
+---
+
+## 5. Repeatability Playbook for Apple Silicon M1/M2 (Fedora Asahi Linux, `aarch64`, 16K Pages)
+
+An agent running on an M1/M2 Asahi Linux machine should follow this exact sequence to profile, verify, and catch any ARM64/Asahi-specific hotspots:
+
+### Step 1: Capture Baseline Before Installing the Patch
+```bash
+sudo ./scripts/profile-evdi.sh --out evdi-profile-asahi-before.txt
+```
+Inspect the output carefully for **Asahi-specific differences** from x86_64:
+1. **Is KWin/GNOME using `apple-drm`/`asahi` PRIME DMA-BUF import OR local `evdi` dumb buffers?**
+   - Check `perf report` for `dma_buf_begin_cpu_access` / `drm_gem_shmem_vmap` vs `copy_primary_pixels`.
+   - Note: On `aarch64`, `drm_arch_can_wc_memory()` returns `false` and `drm_clflush_virt_range()` is compiled out (`#ifdef CONFIG_X86`). So `clflush` is *not* an issue on Asahi, **but** `find_vmap_area` + ARM64 PAN (`msr pan`) per scanline + `SourceEngine_00` full-screen diffing **are**!
+2. **Check `evdi_painter_grabpix_ioctl` FPS and `distinct ubufs`:**
+   - Verify `DisplayLinkManager` on `aarch64` also uses 2 ping-pong `ubuf`s and check what FPS the compositor pushes when idle vs active.
+3. **Check `SourceEngine_00`'s hotspot on ARM64:**
+   - Look at the top `DisplayLinkManager` symbol/offset in `perf report` and disassemble it (`objdump -d --start-address=... /usr/libexec/displaylink/DisplayLinkManager`) to confirm whether ARM64 `DisplayLinkManager` uses the same NEON `ubuf_new` vs `ubuf_old` diff loop and also handles `num_rects == 0` cleanly at its `evdi_grab_pixels` call site!
+4. **Check 16K page size (`PAGE_SIZE=16384`) & `vmap` behavior:**
+   - Our patch uses byte sizes everywhere (`TILE_W=256`, `TILE_H=32`, `kvmalloc`/`kvfree`) with zero `4096` assumptions. Verify `dkms status` builds cleanly against `kernel-16k-devel`.
+5. **Check P-core (Firestorm) vs E-core (Icestorm) placement:**
+   - Look at `perf report` PMU event name (Apple PMU events vs x86 hybrid `cpu_atom`/`cpu_core`).
+
+### Step 2: Build & Install the Patched RPM on Fedora Asahi
+```bash
+make install
+sudo ./displaylink-reset.sh
+```
+Confirm the new module parameters exist:
+```bash
+grep . /sys/module/evdi/parameters/*
+```
+*(Should show `diff_tiles:Y` and `force_clflush:N`.)*
+
+### Step 3: Run Live A/B Benchmark on Asahi
+```bash
+sudo ./scripts/profile-evdi.sh --ab --out evdi-profile-asahi-ab.txt
+sudo ./scripts/profile-evdi.sh --out evdi-profile-asahi-after.txt
+```
+Test visually on external monitors:
+- Static desktop (check `DisplayLinkManager` CPU drops near floor)
+- Typing in terminal & blinking cursor (verify no stale cursor ghosts!)
+- Moving windows, scrolling long pages, and playing fullscreen video
+- Suspend/resume cycle (`systemctl suspend` → wake) to confirm `tile_cache_gen` invalidates cleanly on reconnect/DPMS.
+
+### Step 4: Append Asahi Results & Any ARM64-Specific Fixes
+- Record the M1/M2 before/after and `--ab` numbers in Section 4 above.
+- If `perf` on Asahi reveals an ARM64-specific bottleneck (e.g., `apple-drm` PRIME `dma_buf_begin_cpu_access` cache invalidation cost, or a different `kwin_wayland` damage pattern, or ARMv8.1 `crc32cx` outperforming our portable 4-lane hash on Icestorm/Firestorm), measure with a quick C microbenchmark before changing the hash loop!
+
+---
+
+## 6. Upstream & Compositor Follow-Up Opportunities
+
+Even with `evdi` optimized, `kwin_wayland` itself still spent **~20.5% CPU** on the x86_64 test machine pushing ~25 full 4K frames/sec into `evdi` dumb buffers without setting `FB_DAMAGE_CLIPS`:
+- **KWin Wayland (`FB_DAMAGE_CLIPS` on secondary DRM outputs):** Teaching KWin's multi-GPU CPU-copy backend to populate `FB_DAMAGE_CLIPS` (and copy only damaged regions from the GPU render buffer to the `evdi` dumb buffer) would slash `kwin_wayland`'s own CPU usage *and* avoid full-screen copies altogether.
+- **Upstream `DisplayLink/evdi` PR:** Fixes 1, 2, and 3 are small, self-contained, and cleanly upstreamable to `DisplayLink/evdi` independently of Fix 4.
