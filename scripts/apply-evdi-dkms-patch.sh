@@ -124,13 +124,14 @@ fi
 
 EXPECTED_SRCVER="$(modinfo -F srcversion -k "${KVER}" evdi 2>/dev/null || true)"
 RELOADED=0
+UNLOAD_BUSY=0
+REFCNT=""
 if [[ -d /sys/module/evdi ]]; then
   if rmmod evdi 2>/dev/null; then
     modprobe evdi
   else
-    refcnt="$(cat /sys/module/evdi/refcnt 2>/dev/null || echo '?')"
-    warn "Could not unload evdi (refcnt=${refcnt}; likely held open by compositor/Xwayland/logind)."
-    warn "The patched module IS installed on disk and will load on next logout/reboot."
+    UNLOAD_BUSY=1
+    REFCNT="$(cat /sys/module/evdi/refcnt 2>/dev/null || echo '?')"
   fi
 else
   modprobe evdi
@@ -153,8 +154,13 @@ fi
 if [[ "${RELOADED}" -eq 1 ]]; then
   log "Reloaded evdi successfully! Active parameters (srcversion=${LOADED_SRCVER}):"
   grep . /sys/module/evdi/parameters/* 2>/dev/null || true
+elif [[ "${UNLOAD_BUSY}" -eq 1 ]]; then
+  log "evdi/${EVDI_VER} is installed for kernel ${KVER}, but please reboot (or log out and back in) to activate it:"
+  log "the currently loaded evdi module could not be unloaded while in use (refcnt=${REFCNT}; likely held open by compositor/Xwayland/logind)."
+  if [[ "${ACTION}" == "reload" ]]; then
+    exit 1
+  fi
 else
-  warn "Running kernel still has old evdi loaded (loaded=${LOADED_SRCVER:-none}, installed=${EXPECTED_SRCVER:-unknown})."
-  warn "Log out/reboot (or close processes holding /dev/dri/card* on evdi) to activate the new module."
-  exit 2
+  warn "evdi module failed to load the installed version (loaded=${LOADED_SRCVER:-none}, installed=${EXPECTED_SRCVER:-unknown})."
+  exit 1
 fi
