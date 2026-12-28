@@ -84,9 +84,30 @@ Crucial insight from disassembling `DisplayLinkManager` (`0x24924b` and `0x254d2
 
 ---
 
-## 4. Live A/B Results (x86_64)
+## 4. Live A/B Results (x86_64 — Measured on Linux `7.4.0-6-cachyos`)
 
-*(To be recorded immediately after running `sudo ./scripts/apply-evdi-dkms-patch.sh && sudo ./scripts/profile-evdi.sh --ab` on the host.)*
+Verified live after reboot (`srcversion=5AB19F4ED1FC22AA88E41F6`, `diff_tiles=Y`, `force_clflush=N`) with `sudo ./scripts/profile-evdi.sh --ab` and `sudo ./scripts/profile-evdi.sh`:
+
+### Kernel Path (`ThreadedDevice_` in `evdi.ko`)
+
+| Configuration | `ThreadedDevice_` `sys%` | `vol_cs/s` | Kernel CPU per `vol_cs` | Speedup vs. Stock |
+|---|---:|---:|---:|---:|
+| **Stock `evdi 1.15.1`** (per-scanline `clflush` + 2,160× `copy_to_user`) | 18.0% / 20.0% (×2) | 48.7 / 52.0 | **3.70–3.85 ms** (~7.4 ms/frame) | 1.0× (baseline) |
+| **Patched (`diff_tiles=0, force_clflush=1`)** (coalesced copy, legacy `clflush`) | 3.0% | 11.6 | **2.59 ms** (~5.2 ms/frame) | **1.4×** |
+| **Patched (`diff_tiles=0, force_clflush=0`)** (Phase 1: no `clflush` + coalesced copy) | 2.2% | 10.2 | **2.16 ms** (~4.3 ms/frame) | **1.7×** |
+| **Patched (`diff_tiles=1, force_clflush=0`)** (Phase 1+2: + band-streaming tile diff) | 1.4% | 12.0 | **1.17 ms** (~2.3 ms/frame) | **3.2×** |
+
+- Under heavy dual-4K active load (~58 fps total), `ThreadedDevice_` kernel CPU dropped from **37.5% → 15.4%** (`total sys` from **39.5% → 19.3%**).
+- Under light desktop/idle load (~1.7 fps), `DisplayLinkManager` dropped to **1.4% total CPU** (`1.2% user`, `0.2% sys`).
+
+### Post-Patch `perf` Verification (`diff_tiles=1, force_clflush=0`)
+- **`_copy_to_user`**: **42.66% → < 0.5%** (disappeared from top hotspots completely!).
+- **`drm_clflush_virt_range`**: **16.44% → 0.00%** (eliminated).
+- **`find_vmap_area` + `_raw_spin_lock`**: **6.78% → 0.00%** (eliminated).
+- Remaining kernel samples (~21% of the tiny 71-sample post-patch capture) are purely our 4-lane `rorx` band-hashing loop in `evdi` (`0x7470–0x74ab`), bound by DRAM read bandwidth.
+
+### Key Empirical Learning About `DisplayLinkManager` `SourceEngine_00`
+In the live A/B test at ~5.5 fps (`10–12 vol_cs/s`), `SourceEngine_00` remained steady at **2.8% → 2.8% → 3.0%** across all three configs (still spending its samples in `0x24924b`/`0x249251`). This proves empirically that when a frame has `>= 1` dirty rect, closed-source `DisplayLinkManager` still runs its full-screen SSE2 `ubuf_new` vs `ubuf_old` diff pass regardless of how narrow `cmd->rects` is. Even so, `diff_tiles=1` cuts `ThreadedDevice_` kernel CPU **in half again** over Phase 1 (`2.16 ms → 1.17 ms` per `vol_cs`) by eliminating unchanged `copy_to_user()` traffic, and allows `DisplayLinkManager` to skip frames entirely whenever `num_rects == 0`.
 
 ---
 

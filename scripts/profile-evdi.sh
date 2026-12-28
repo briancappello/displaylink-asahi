@@ -236,7 +236,9 @@ PY
     [[ -f "${c}/status" ]] || continue
     st="$(cat "${c}/status" 2>/dev/null || true)"
     [[ "${st}" == "connected" ]] || continue
-    drv="$(basename "$(readlink -f "${c}/device/driver" 2>/dev/null)" 2>/dev/null || echo unknown)"
+    card="${c##*/}"
+    card="${card%%-*}"
+    drv="$(basename "$(readlink -f "/sys/class/drm/${card}/device/driver" 2>/dev/null)" 2>/dev/null || echo unknown)"
     mode="$(head -n 1 "${c}/modes" 2>/dev/null || true)"
     echo "  $(basename "${c}"): driver=${drv} status=${st} top_mode=${mode}"
   done
