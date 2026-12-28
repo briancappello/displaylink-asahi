@@ -56,7 +56,7 @@ ORIG_FORCE_CLFLUSH=""
 [[ -r /sys/module/evdi/parameters/diff_tiles ]] && ORIG_DIFF_TILES="$(cat /sys/module/evdi/parameters/diff_tiles)"
 [[ -r /sys/module/evdi/parameters/force_clflush ]] && ORIG_FORCE_CLFLUSH="$(cat /sys/module/evdi/parameters/force_clflush)"
 
-DLM_PID="$(pgrep -n -f DisplayLinkManager || true)"
+DLM_PID="$(pgrep -n -x DisplayLinkMana 2>/dev/null || pgrep -n -f '/DisplayLinkManager$' 2>/dev/null || true)"
 if [[ -z "${DLM_PID}" ]]; then
   echo "ERROR: DisplayLinkManager is not running." >&2
   exit 1
@@ -74,12 +74,14 @@ for c in kwin_wayland gnome-shell sway hyprland cosmic-comp weston Xorg; do
 done
 
 cleanup() {
-  if [[ -w "${T}/events/kprobes/evdi_grabpix/enable" ]]; then
-    echo 0 > "${T}/events/kprobes/evdi_grabpix/enable" || true
-  fi
-  if grep -q 'evdi_grabpix' "${T}/kprobe_events" 2>/dev/null; then
-    echo "-:evdi_grabpix" >> "${T}/kprobe_events" || true
-  fi
+  for ev in evdi_grabpix evdi_cur; do
+    if [[ -w "${T}/events/kprobes/${ev}/enable" ]]; then
+      echo 0 > "${T}/events/kprobes/${ev}/enable" || true
+    fi
+    if grep -q "${ev}" "${T}/kprobe_events" 2>/dev/null; then
+      echo "-:${ev}" >> "${T}/kprobe_events" || true
+    fi
+  done
   echo "${ORIG_KPTR}" > /proc/sys/kernel/kptr_restrict 2>/dev/null || true
   if [[ -n "${ORIG_DIFF_TILES}" && -w /sys/module/evdi/parameters/diff_tiles ]]; then
     echo "${ORIG_DIFF_TILES}" > /sys/module/evdi/parameters/diff_tiles 2>/dev/null || true
@@ -166,21 +168,26 @@ sample_grabpix_kprobe() {
     return 0
   fi
 
-  if [[ -w "${T}/events/kprobes/evdi_grabpix/enable" ]]; then
-    echo 0 > "${T}/events/kprobes/evdi_grabpix/enable" || true
-  fi
-  if grep -q 'evdi_grabpix' "${T}/kprobe_events" 2>/dev/null; then
-    echo "-:evdi_grabpix" >> "${T}/kprobe_events" || true
-  fi
+  for ev in evdi_grabpix evdi_cur; do
+    if [[ -w "${T}/events/kprobes/${ev}/enable" ]]; then
+      echo 0 > "${T}/events/kprobes/${ev}/enable" || true
+    fi
+    if grep -q "${ev}" "${T}/kprobe_events" 2>/dev/null; then
+      echo "-:${ev}" >> "${T}/kprobe_events" || true
+    fi
+  done
 
   # Stable UAPI struct drm_evdi_grabpix layout (identical on x86_64 and aarch64):
   #   +0x04 s32 buf_width, +0x08 s32 buf_height, +0x0c s32 buf_byte_stride,
   #   +0x10 u64 buffer, +0x18 s32 num_rects
   echo "p:evdi_grabpix evdi:evdi_painter_grabpix_ioctl w=+4(${data_reg}):s32 h=+8(${data_reg}):s32 stride=+12(${data_reg}):s32 ubuf=+16(${data_reg}):x64" >> "${T}/kprobe_events"
+  echo "p:evdi_cur evdi:copy_cursor_pixels" >> "${T}/kprobe_events" 2>/dev/null || true
   : > "${T}/trace"
   echo 1 > "${T}/events/kprobes/evdi_grabpix/enable"
+  [[ -w "${T}/events/kprobes/evdi_cur/enable" ]] && echo 1 > "${T}/events/kprobes/evdi_cur/enable"
   sleep "${secs}"
   echo 0 > "${T}/events/kprobes/evdi_grabpix/enable"
+  [[ -w "${T}/events/kprobes/evdi_cur/enable" ]] && echo 0 > "${T}/events/kprobes/evdi_cur/enable"
 
   python3 - "${T}/trace" "${secs}" <<'PY'
 import sys, re, collections
@@ -189,8 +196,12 @@ by_tid = collections.defaultdict(int)
 ubufs = collections.defaultdict(set)
 modes = collections.Counter()
 total = 0
+cur_calls = 0
 with open(sys.argv[1], "r", errors="replace") as f:
     for line in f:
+        if "evdi_cur:" in line:
+            cur_calls += 1
+            continue
         if "evdi_grabpix:" not in line:
             continue
         total += 1
@@ -201,6 +212,7 @@ with open(sys.argv[1], "r", errors="replace") as f:
         ubufs[tid].add(kv.get("ubuf"))
         modes[(kv.get("w"), kv.get("h"), kv.get("stride"))] += 1
 print(f"Total evdi_painter_grabpix_ioctl calls in {secs:.1f}s: {total} ({total/secs:.1f}/s)")
+print(f"Total copy_cursor_pixels calls in {secs:.1f}s: {cur_calls} (0 means cursor_events_enabled=true)")
 for tid, calls in sorted(by_tid.items()):
     print(f"  TID {tid}: {calls} calls ({calls/secs:.1f} fps), distinct ubufs={len(ubufs[tid])}")
 print("Observed (width, height, stride):")
