@@ -225,7 +225,7 @@ PY
   echo "=== SYSTEM CONTEXT ==="
   echo "Date:       $(date -Iseconds)"
   echo "Kernel:     $(uname -r) (${ARCH}, PAGE_SIZE=$(getconf PAGE_SIZE))"
-  echo "CPU:        $(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/,"",$2); if (!seen[$2]++) { out = (out ? out " / " : "") $2 }} END{print out}')"
+  echo "CPU:        $(lscpu | awk -F: '/^[[:space:]]*Model name:/{gsub(/^[ \t]+/,"",$2); if (!seen[$2]++) { out = (out ? out " / " : "") $2 }} END{print out}')"
   echo "Compositor: ${COMP_NAME:-unknown} (PID ${COMP_PID:-none})"
   echo "DLM PID:    ${DLM_PID}"
   echo "EVDI ver:   $(cat /sys/devices/evdi/version 2>/dev/null || echo unknown)"
@@ -287,7 +287,7 @@ else
   if command -v perf >/dev/null 2>&1; then
     echo 0 > /proc/sys/kernel/kptr_restrict 2>/dev/null || true
     perf record -F 999 -p "${DLM_PID}" -g -o "${PERF_DATA}" -- sleep "${SAMPLE_SECS}" >> "${OUT}" 2>&1 || true
-    perf report -i "${PERF_DATA}" --stdio --no-children --percent-limit 0.5 2>&1 | head -n 80 >> "${OUT}" || true
+    perf report -i "${PERF_DATA}" --stdio --no-children --no-call-graph --percent-limit 0.5 2>&1 | head -n 120 >> "${OUT}" || true
   else
     echo "perf not installed — install linux-tools / perf to capture symbol hotspots." >> "${OUT}"
   fi
