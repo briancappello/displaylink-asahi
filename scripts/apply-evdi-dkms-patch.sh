@@ -52,18 +52,31 @@ fi
 
 if [[ "${ACTION}" != "reload" ]]; then
   log "Detected DKMS module: evdi/${EVDI_VER} (${SRC_DIR}) for kernel ${KVER}"
+  STAMP_FILE="${SRC_DIR}/.evdi-cpu-optimizations.sha256"
+  PATCH_SHA="$(sha256sum "${PATCH_FILE}" | awk '{print $1}')"
+  NEED_BUILD=1
 
   if [[ "${ACTION}" == "apply" ]]; then
     if [[ ! -d "${BACKUP_DIR}" ]]; then
+      if grep -q "evdi_diff_tiles" "${SRC_DIR}/evdi_params.c" 2>/dev/null; then
+        echo "ERROR: ${SRC_DIR} is already patched, but pristine backup ${BACKUP_DIR} is missing." >&2
+        echo "Reinstall your distro's evdi-dkms package first so the updated patch can apply cleanly." >&2
+        exit 1
+      fi
       log "Backing up original source to ${BACKUP_DIR}..."
       cp -a "${SRC_DIR}" "${BACKUP_DIR}"
     fi
 
-    if grep -q "evdi_diff_tiles" "${SRC_DIR}/evdi_params.c" 2>/dev/null; then
-      log "Patch already applied in ${SRC_DIR}."
+    CUR_SHA="$(cat "${STAMP_FILE}" 2>/dev/null || true)"
+    if [[ "${CUR_SHA}" == "${PATCH_SHA}" ]] && dkms status -m evdi -v "${EVDI_VER}" -k "${KVER}" | grep -q "installed"; then
+      log "Exact patch (${PATCH_SHA:0:12}) is already built and installed for ${KVER}."
+      NEED_BUILD=0
     else
-      log "Applying ${PATCH_FILE} to ${SRC_DIR}..."
+      log "Restoring pristine source from ${BACKUP_DIR} and applying ${PATCH_FILE} (${PATCH_SHA:0:12})..."
+      rm -rf "${SRC_DIR}"
+      cp -a "${BACKUP_DIR}" "${SRC_DIR}"
       (cd "${SRC_DIR}" && patch --batch --no-backup-if-mismatch -p2 < "${PATCH_FILE}")
+      echo "${PATCH_SHA}" > "${STAMP_FILE}"
     fi
   else
     if [[ ! -d "${BACKUP_DIR}" ]]; then
@@ -75,9 +88,11 @@ if [[ "${ACTION}" != "reload" ]]; then
     cp -a "${BACKUP_DIR}" "${SRC_DIR}"
   fi
 
-  log "Rebuilding and installing evdi/${EVDI_VER} via DKMS for ${KVER}..."
-  dkms build -m evdi -v "${EVDI_VER}" -k "${KVER}" --force
-  dkms install -m evdi -v "${EVDI_VER}" -k "${KVER}" --force
+  if [[ "${NEED_BUILD}" -eq 1 ]]; then
+    log "Rebuilding and installing evdi/${EVDI_VER} via DKMS for ${KVER}..."
+    dkms build -m evdi -v "${EVDI_VER}" -k "${KVER}" --force
+    dkms install -m evdi -v "${EVDI_VER}" -k "${KVER}" --force
+  fi
 fi
 
 # Detect displaylink systemd service name (displaylink-driver on Fedora, displaylink on Arch)

@@ -13,13 +13,14 @@ For general upstream documentation (Secure Boot/MOK enrollment, hardware quirks,
 
 ## Build and Install
 
-Ensure `dkms`, `kernel-16k-devel`, `rpm-build`, `gcc-c++`, `libdrm-devel`, and `make` are installed, then run:
+`make install` is the single install/upgrade entrypoint on every machine:
 
 ```shell
 make install
 ```
 
-This runs `make rpm-github` (building `aarch64/displaylink-<VERSION>-<RELEASE>.github_evdi.aarch64.rpm` using the tagged `DisplayLink/evdi` release) and installs/upgrades it via `sudo dnf install`.
+- **Fedora / Asahi Linux (`dnf` present)**: ensures `dkms`, `kernel-16k-devel`, `rpm-build`, `gcc-c++`, `libdrm-devel`, and `make` are used to run `make rpm-github` (building `aarch64/displaylink-<VERSION>-<RELEASE>.github_evdi.aarch64.rpm`) and installs/upgrades via `sudo dnf install`.
+- **Non-RPM DKMS hosts (Arch / CachyOS / Debian / Ubuntu)**: idempotently applies the current `evdi-cpu-optimizations.patch` to the installed `/usr/src/evdi-*` DKMS tree (restoring from pristine backup whenever the patch changes), rebuilds/installs via DKMS for `$(uname -r)`, and reloads `evdi`.
 
 ## Keeping It Installed Across Fedora Kernel Bumps
 

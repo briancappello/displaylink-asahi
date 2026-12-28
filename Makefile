@@ -22,8 +22,10 @@ EVDI_MAIN_REPO     := https://github.com/DisplayLink/evdi.git
 EVDI_MAIN_BASE_DIR := /var/tmp
 EVDI_MAIN          := $(EVDI_MAIN_BASE_DIR)/evdi-$(VERSION)
 
-BUILD_DEPS := $(DAEMON_PKG) $(SPEC_FILE)
-BUILD_DEPS_GITHUB_EVDI := $(DAEMON_PKG) $(EVDI_PKG) $(SPEC_FILE)
+PATCH_DEPS := evdi-cpu-optimizations.patch displaylink-driver.service displaylink-sleep-extractor.sh displaylink-udev-extractor.sh displaylink-udev-script.patch
+BUILD_DEPS := $(DAEMON_PKG) $(SPEC_FILE) $(PATCH_DEPS)
+BUILD_DEPS_GITHUB_EVDI := $(DAEMON_PKG) $(EVDI_PKG) $(SPEC_FILE) $(PATCH_DEPS)
+HAS_DNF := $(shell command -v dnf >/dev/null 2>&1 && echo 1 || echo 0)
 
 #
 # Targets
@@ -83,8 +85,13 @@ rpm-github: $(RPM_GITHUB_EVDI)
 
 srpm-github: $(SRPM_GITHUB_EVDI)
 
+ifeq ($(HAS_DNF),1)
 install: rpm-github
 	sudo dnf install $(RPM_GITHUB_EVDI)
+else
+install:
+	sudo ./scripts/apply-evdi-dkms-patch.sh
+endif
 
 # Pull latest code from main branch
 devel: main

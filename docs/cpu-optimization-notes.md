@@ -171,16 +171,16 @@ Inspect the output carefully for **Asahi-specific differences** from x86_64:
 5. **Check P-core (Firestorm) vs E-core (Icestorm) placement:**
    - Look at `perf report` PMU event name (Apple PMU events vs x86 hybrid `cpu_atom`/`cpu_core`).
 
-### Step 2: Build & Install the Patched RPM on Fedora Asahi
+### Step 2: Build & Install the Patched Driver (`make install` on any distro)
 ```bash
 make install
-sudo ./displaylink-reset.sh
 ```
-Confirm the new module parameters exist:
+*(On Fedora/Asahi RPM hosts, `make install` builds and upgrades the RPM via `dnf`; on Arch/CachyOS/Debian/Ubuntu DKMS hosts, `make install` idempotently patches, rebuilds, and reloads the installed DKMS `evdi` module.)*
+Confirm the new module parameters exist (after reboot/re-login if KWin held `/dev/dri/card*` open):
 ```bash
 grep . /sys/module/evdi/parameters/*
 ```
-*(Should show `diff_tiles:Y` and `force_clflush:N`.)*
+*(Should show `diff_tiles:Y`, `force_clflush:N`, and `asahi_cached_vmap:Y` on ARM64.)*
 
 ### Step 3: Run Live A/B Benchmark on Asahi
 ```bash
