@@ -1,6 +1,6 @@
 %{!?_daemon_version:%global _daemon_version 6.4.0-22}
 %{!?_version:%global _version 1.15.1}
-%{!?_release:%global _release 3}
+%{!?_release:%global _release 4}
 
 # Disable RPATH since DisplayLinkManager contains this.
 # Fedora 35 enforces this check and will stop rpmbuild from
@@ -41,6 +41,7 @@ Source8:  displaylink-udev-extractor.sh
 Source9:  evdi.conf
 
 Patch0:   displaylink-udev-script.patch
+Patch1:   evdi-cpu-optimizations.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  libdrm-devel
@@ -100,7 +101,7 @@ cd evdi-%{version}
 
 %if !0%{?_rawhide}
 # Add any patches here
-
+patch --no-backup-if-mismatch -p1 < %{PATCH1}
 %endif
 
 sed -i 's/\r//' README.md
@@ -282,6 +283,16 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
+* Sun Dec 27 2026 Brian Cappello <briancappello@gmail.com> 1.15.1-4
+- Add cross-platform evdi-cpu-optimizations.patch:
+  - Skip unnecessary x86 drm_clflush_virt_range() on local non-imported dumb buffers
+  - Coalesce contiguous full-width scanlines into a single copy_to_user()
+    (eliminates per-scanline find_vmap_area / vmap_area_lock contention)
+  - Fix copy_primary_pixels_on_xe() to respect dirty_rects and reuse a
+    persistent staging buffer instead of per-frame vmalloc/vfree
+  - Add band-streaming tile diffing (diff_tiles=1) to skip unchanged tiles and
+    narrow dirty_rects returned to DisplayLinkManager
+
 * Sun Dec 27 2026 Brian Cappello <briancappello@gmail.com> 1.15.1-3
 - Rebase Asahi sleep/resume fixes onto upstream 6.4.0-22 / evdi 1.15.1-2:
   - Keep custom systemd-sleep hook (direct systemctl stop/start + udev trigger
