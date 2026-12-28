@@ -41,28 +41,25 @@
  }
  
  uint32_t evdi_gem_object_handle_lookup(struct drm_file *filp,
-@@ -393,9 +402,11 @@
- 		if (!obj->vmapping)
- 			return -ENOMEM;
- #endif
+@@ -390,3 +399,5 @@
+ 		obj->vmap_is_iomem = map.is_iomem;
 +		obj->vmap_from_import_attach = true;
- 		return 0;
- 	}
- 
-+	obj->vmap_from_import_attach = false;
- 	ret = evdi_pin_pages(obj);
- 	if (ret)
- 		return ret;
-@@ -408,7 +419,7 @@
- 
- void evdi_gem_vunmap(struct evdi_gem_object *obj)
+ #else
++		obj->vmap_from_import_attach = true;
+ 		obj->vmapping = dma_buf_vmap(obj->base.import_attach->dmabuf);
+@@ -410,6 +421,10 @@
  {
 -	if (evdi_drm_gem_object_use_import_attach(&obj->base)) {
++	if (obj->vmap_from_import_attach && !obj->vmapping) {
++		obj->vmap_from_import_attach = false;
++		return;
++	}
 +	if (obj->vmap_from_import_attach) {
  #ifdef EVDI_HAVE_IOSYS_MAP
  		struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
  
-@@ -436,6 +447,7 @@
+ 		if (obj->vmap_is_iomem)
+@@ -436,6 +451,7 @@
  		dma_buf_vunmap(obj->base.import_attach->dmabuf, obj->vmapping);
  #endif
  		obj->vmapping = NULL;
