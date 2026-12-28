@@ -4,8 +4,9 @@
 # on non-RPM hosts using DKMS (e.g. Arch / CachyOS / Debian / Ubuntu).
 #
 # Usage:
-#   sudo ./scripts/apply-evdi-dkms-patch.sh           # Apply patch, rebuild DKMS, reload evdi
-#   sudo ./scripts/apply-evdi-dkms-patch.sh --revert  # Restore original source, rebuild, reload
+#   sudo ./scripts/apply-evdi-dkms-patch.sh               # Apply patch, rebuild DKMS, reload evdi
+#   sudo ./scripts/apply-evdi-dkms-patch.sh --reload-only # Just reload evdi + restart service
+#   sudo ./scripts/apply-evdi-dkms-patch.sh --revert      # Restore original source, rebuild, reload
 #
 
 set -euo pipefail
@@ -18,9 +19,10 @@ KVER="$(uname -r)"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --revert) ACTION="revert"; shift ;;
-    --kver)   KVER="$2"; shift 2 ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    --revert)      ACTION="revert"; shift ;;
+    --reload-only) ACTION="reload"; shift ;;
+    --kver)        KVER="$2"; shift 2 ;;
+    -h|--help)     sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -48,38 +50,40 @@ if [[ ! -d "${SRC_DIR}" ]]; then
   exit 1
 fi
 
-log "Detected DKMS module: evdi/${EVDI_VER} (${SRC_DIR}) for kernel ${KVER}"
+if [[ "${ACTION}" != "reload" ]]; then
+  log "Detected DKMS module: evdi/${EVDI_VER} (${SRC_DIR}) for kernel ${KVER}"
 
-if [[ "${ACTION}" == "apply" ]]; then
-  if [[ ! -d "${BACKUP_DIR}" ]]; then
-    log "Backing up original source to ${BACKUP_DIR}..."
-    cp -a "${SRC_DIR}" "${BACKUP_DIR}"
-  fi
+  if [[ "${ACTION}" == "apply" ]]; then
+    if [[ ! -d "${BACKUP_DIR}" ]]; then
+      log "Backing up original source to ${BACKUP_DIR}..."
+      cp -a "${SRC_DIR}" "${BACKUP_DIR}"
+    fi
 
-  if grep -q "evdi_diff_tiles" "${SRC_DIR}/evdi_params.c" 2>/dev/null; then
-    log "Patch already applied in ${SRC_DIR}."
+    if grep -q "evdi_diff_tiles" "${SRC_DIR}/evdi_params.c" 2>/dev/null; then
+      log "Patch already applied in ${SRC_DIR}."
+    else
+      log "Applying ${PATCH_FILE} to ${SRC_DIR}..."
+      (cd "${SRC_DIR}" && patch --batch --no-backup-if-mismatch -p2 < "${PATCH_FILE}")
+    fi
   else
-    log "Applying ${PATCH_FILE} to ${SRC_DIR}..."
-    (cd "${SRC_DIR}" && patch --batch --no-backup-if-mismatch -p2 < "${PATCH_FILE}")
+    if [[ ! -d "${BACKUP_DIR}" ]]; then
+      echo "ERROR: No backup found at ${BACKUP_DIR}; cannot revert." >&2
+      exit 1
+    fi
+    log "Restoring original source from ${BACKUP_DIR}..."
+    rm -rf "${SRC_DIR}"
+    cp -a "${BACKUP_DIR}" "${SRC_DIR}"
   fi
-else
-  if [[ ! -d "${BACKUP_DIR}" ]]; then
-    echo "ERROR: No backup found at ${BACKUP_DIR}; cannot revert." >&2
-    exit 1
-  fi
-  log "Restoring original source from ${BACKUP_DIR}..."
-  rm -rf "${SRC_DIR}"
-  cp -a "${BACKUP_DIR}" "${SRC_DIR}"
-fi
 
-log "Rebuilding and installing evdi/${EVDI_VER} via DKMS for ${KVER}..."
-dkms build -m evdi -v "${EVDI_VER}" -k "${KVER}" --force
-dkms install -m evdi -v "${EVDI_VER}" -k "${KVER}" --force
+  log "Rebuilding and installing evdi/${EVDI_VER} via DKMS for ${KVER}..."
+  dkms build -m evdi -v "${EVDI_VER}" -k "${KVER}" --force
+  dkms install -m evdi -v "${EVDI_VER}" -k "${KVER}" --force
+fi
 
 # Detect displaylink systemd service name (displaylink-driver on Fedora, displaylink on Arch)
 DL_SVC=""
 for svc in displaylink-driver.service displaylink.service; do
-  if systemctl list-unit-files "${svc}" --no-legend 2>/dev/null | grep -q "${svc}"; then
+  if systemctl cat "${svc}" >/dev/null 2>&1; then
     DL_SVC="${svc}"
     break
   fi
@@ -96,19 +100,29 @@ sleep 1
 
 if [[ -w /sys/devices/evdi/remove_all ]]; then
   echo 1 > /sys/devices/evdi/remove_all 2>/dev/null || true
-  sleep 1
+  for _ in 1 2 3 4 5; do
+    refcnt="$(cat /sys/module/evdi/refcnt 2>/dev/null || echo 0)"
+    [[ "${refcnt}" == "0" ]] && break
+    sleep 1
+  done
 fi
 
+EXPECTED_SRCVER="$(modinfo -F srcversion -k "${KVER}" evdi 2>/dev/null || true)"
 RELOADED=0
-if lsmod | grep -qw evdi; then
-  if modprobe -r evdi 2>/dev/null; then
+if [[ -d /sys/module/evdi ]]; then
+  if rmmod evdi 2>/dev/null; then
     modprobe evdi
-    RELOADED=1
   else
-    warn "evdi is still held open by the compositor (e.g. kwin_wayland). Log out or reboot to load the newly built module."
+    refcnt="$(cat /sys/module/evdi/refcnt 2>/dev/null || echo '?')"
+    warn "Could not unload evdi (refcnt=${refcnt}; likely held open by compositor/Xwayland/logind)."
+    warn "The patched module IS installed on disk and will load on next logout/reboot."
   fi
 else
   modprobe evdi
+fi
+
+LOADED_SRCVER="$(cat /sys/module/evdi/srcversion 2>/dev/null || true)"
+if [[ -n "${EXPECTED_SRCVER}" && "${LOADED_SRCVER}" == "${EXPECTED_SRCVER}" ]]; then
   RELOADED=1
 fi
 
@@ -122,6 +136,10 @@ if [[ -n "${DL_SVC}" ]]; then
 fi
 
 if [[ "${RELOADED}" -eq 1 ]]; then
-  log "Reloaded evdi successfully! Active parameters:"
+  log "Reloaded evdi successfully! Active parameters (srcversion=${LOADED_SRCVER}):"
   grep . /sys/module/evdi/parameters/* 2>/dev/null || true
+else
+  warn "Running kernel still has old evdi loaded (loaded=${LOADED_SRCVER:-none}, installed=${EXPECTED_SRCVER:-unknown})."
+  warn "Log out/reboot (or close processes holding /dev/dri/card* on evdi) to activate the new module."
+  exit 2
 fi

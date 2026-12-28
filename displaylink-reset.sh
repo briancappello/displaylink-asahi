@@ -116,7 +116,7 @@ fi
 # 4. Reload the evdi kernel module
 # ---------------------------------------------------------------------------
 log "Reloading evdi kernel module..."
-if lsmod | grep -qw evdi; then
+if [[ -d /sys/module/evdi ]]; then
   modprobe -r evdi 2>/dev/null || {
     warn "Could not unload evdi (may be in use). Continuing with existing module."
   }
