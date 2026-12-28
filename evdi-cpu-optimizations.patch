@@ -1,6 +1,16 @@
---- a/module/evdi_fb.c	2026-12-23 21:31:51.000000000 -0700
-+++ b/module/evdi_fb.c	2026-12-27 18:01:54.854658630 -0700
-@@ -249,7 +249,6 @@
+--- a/module/evdi_drm_drv.h	2026-09-15 02:11:17.000000000 -0600
++++ b/module/evdi_drm_drv.h	2026-12-28 13:34:46.572411995 -0700
+@@ -70,6 +70,7 @@
+ #if defined(EVDI_HAVE_IOSYS_MAP) || defined(EVDI_HAVE_DMA_BUF_MAP)
+ 	bool vmap_is_iomem;
+ #endif
++	bool vmap_from_import_attach;
+ 	struct sg_table *sg;
+ 	bool allow_sw_cursor_rect_updates;
+ };
+--- a/module/evdi_fb.c	2026-09-15 02:11:17.000000000 -0600
++++ b/module/evdi_fb.c	2026-12-28 13:34:46.568747689 -0700
+@@ -244,7 +244,6 @@
  		return false;
  
  	return strncmp("xe", dmabuf->owner->name, min_t(size_t, 2, strlen(dmabuf->owner->name))) == 0;
@@ -8,8 +18,60 @@
  }
  #endif
  
---- a/module/evdi_painter.c	2026-12-23 21:31:51.000000000 -0700
-+++ b/module/evdi_painter.c	2026-12-27 18:01:54.862658682 -0700
+--- a/module/evdi_gem.c	2026-09-15 02:11:17.000000000 -0600
++++ b/module/evdi_gem.c	2026-12-28 13:34:46.572779329 -0700
+@@ -72,10 +72,19 @@
+ 
+ static bool evdi_drm_gem_object_use_import_attach(struct drm_gem_object *obj)
+ {
++	const char *owner;
++
+ 	if (!obj || !obj->import_attach || !obj->import_attach->dmabuf->owner)
+ 		return false;
+ 
+-	return strcmp(obj->import_attach->dmabuf->owner->name, "amdgpu") != 0;
++	owner = obj->import_attach->dmabuf->owner->name;
++	if (strcmp(owner, "amdgpu") == 0)
++		return false;
++#if defined(CONFIG_ARM64)
++	if (evdi_asahi_cached_vmap && strcmp(owner, "asahi") == 0)
++		return false;
++#endif
++	return true;
+ }
+ 
+ uint32_t evdi_gem_object_handle_lookup(struct drm_file *filp,
+@@ -393,9 +402,11 @@
+ 		if (!obj->vmapping)
+ 			return -ENOMEM;
+ #endif
++		obj->vmap_from_import_attach = true;
+ 		return 0;
+ 	}
+ 
++	obj->vmap_from_import_attach = false;
+ 	ret = evdi_pin_pages(obj);
+ 	if (ret)
+ 		return ret;
+@@ -408,7 +419,7 @@
+ 
+ void evdi_gem_vunmap(struct evdi_gem_object *obj)
+ {
+-	if (evdi_drm_gem_object_use_import_attach(&obj->base)) {
++	if (obj->vmap_from_import_attach) {
+ #ifdef EVDI_HAVE_IOSYS_MAP
+ 		struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
+ 
+@@ -436,6 +447,7 @@
+ 		dma_buf_vunmap(obj->base.import_attach->dmabuf, obj->vmapping);
+ #endif
+ 		obj->vmapping = NULL;
++		obj->vmap_from_import_attach = false;
+ 		return;
+ 	}
+ 
+--- a/module/evdi_painter.c	2026-09-15 02:11:17.000000000 -0600
++++ b/module/evdi_painter.c	2026-12-28 13:34:46.569325858 -0700
 @@ -26,6 +26,8 @@
  #include "evdi_cursor.h"
  #include "evdi_params.h"
@@ -332,7 +394,7 @@
 -	vfree(dst_mapping.vaddr);
  	return 0;
 +}
- 
++
 +static int evdi_emit_dirty_rects(const struct evdi_tile_cache *tc,
 +				 struct drm_clip_rect *out_rects,
 +				 int max_out_rects)
@@ -678,7 +740,7 @@
 +				return -EFAULT;
 +		}
 +	}
-+
+ 
 +	return 0;
  }
  #endif
@@ -792,7 +854,7 @@
  	if (!painter)
  		return -ENODEV;
  
-@@ -1219,12 +1816,6 @@
+@@ -1226,12 +1823,6 @@
  		goto err_fb;
  	}
  
@@ -805,7 +867,7 @@
  	import_attach = efb->obj->base.import_attach;
  	if (import_attach) {
  		ret = dma_buf_begin_cpu_access(import_attach->dmabuf,
-@@ -1235,13 +1826,20 @@
+@@ -1242,13 +1833,20 @@
  		}
  	}
  
@@ -828,7 +890,7 @@
  	if (err == 0 && !evdi->cursor_events_enabled)
  		copy_cursor_pixels(efb,
  				   cmd->buffer,
-@@ -1252,6 +1850,16 @@
+@@ -1259,6 +1857,16 @@
  		dma_buf_end_cpu_access(import_attach->dmabuf,
  				       DMA_FROM_DEVICE);
  
@@ -845,7 +907,7 @@
  err_fb:
  	evdi_send_vblank(crtc, vblank);
  
-@@ -1399,6 +2007,8 @@
+@@ -1401,6 +2009,8 @@
  	dev->painter = kzalloc_obj(*dev->painter, GFP_KERNEL);
  	if (dev->painter) {
  		mutex_init(&dev->painter->lock);
@@ -854,7 +916,7 @@
  		dev->painter->edid = NULL;
  		dev->painter->edid_length = 0;
  		dev->painter->needs_full_modeset = true;
-@@ -1445,6 +2055,15 @@
+@@ -1447,6 +2057,15 @@
  
  	painter->drm_device = NULL;
  	painter_unlock(painter);
@@ -870,7 +932,7 @@
  	kfree(painter);
  }
  
-@@ -1475,8 +2094,10 @@
+@@ -1477,8 +2096,10 @@
  
  void evdi_painter_force_full_modeset(struct evdi_painter *painter)
  {
@@ -882,18 +944,19 @@
  }
  
  static struct drm_pending_event *create_ddcci_data_event(struct i2c_msg *msg)
---- a/module/evdi_params.c	2026-12-23 21:31:51.000000000 -0700
-+++ b/module/evdi_params.c	2026-12-27 18:01:54.844658565 -0700
-@@ -15,6 +15,8 @@
+--- a/module/evdi_params.c	2026-09-15 02:11:17.000000000 -0600
++++ b/module/evdi_params.c	2026-12-28 13:34:46.572641620 -0700
+@@ -15,6 +15,9 @@
  
  unsigned int evdi_loglevel __read_mostly = EVDI_LOGLEVEL_INFO;
  unsigned short int evdi_initial_device_count __read_mostly;
 +bool evdi_diff_tiles __read_mostly = true;
 +bool evdi_force_clflush __read_mostly;
++bool evdi_asahi_cached_vmap __read_mostly = true;
  
  module_param_named(initial_loglevel, evdi_loglevel, int, 0400);
  MODULE_PARM_DESC(initial_loglevel, "Initial log level");
-@@ -23,3 +25,11 @@
+@@ -23,3 +26,15 @@
  		   evdi_initial_device_count, ushort, 0644);
  MODULE_PARM_DESC(initial_device_count, "Initial DRM device count (default: 0)");
  
@@ -905,13 +968,18 @@
 +MODULE_PARM_DESC(force_clflush,
 +		 "Force clflush on local non-imported buffers on x86 (default: N)");
 +
---- a/module/evdi_params.h	2026-12-23 21:31:51.000000000 -0700
-+++ b/module/evdi_params.h	2026-12-27 18:01:54.839658532 -0700
-@@ -11,5 +11,7 @@
++module_param_named(asahi_cached_vmap, evdi_asahi_cached_vmap, bool, 0644);
++MODULE_PARM_DESC(asahi_cached_vmap,
++		 "Use cached PAGE_KERNEL vmap for coherent Apple Silicon asahi PRIME buffers (default: Y)");
++
+--- a/module/evdi_params.h	2026-09-15 02:11:17.000000000 -0600
++++ b/module/evdi_params.h	2026-12-28 13:34:46.572531162 -0700
+@@ -11,5 +11,8 @@
  
  extern unsigned int evdi_loglevel;
  extern unsigned short int evdi_initial_device_count;
 +extern bool evdi_diff_tiles;
 +extern bool evdi_force_clflush;
++extern bool evdi_asahi_cached_vmap;
  
  #endif /* EVDI_PARAMS_H */

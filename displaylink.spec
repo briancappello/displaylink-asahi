@@ -1,6 +1,6 @@
 %{!?_daemon_version:%global _daemon_version 6.4.0-22}
 %{!?_version:%global _version 1.15.1}
-%{!?_release:%global _release 4}
+%{!?_release:%global _release 5}
 
 # Disable RPATH since DisplayLinkManager contains this.
 # Fedora 35 enforces this check and will stop rpmbuild from
@@ -283,6 +283,11 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
+* Mon Dec 28 2026 Brian Cappello <briancappello@gmail.com> 1.15.1-5
+- Use cached PAGE_KERNEL vmap for coherent Apple Silicon asahi PRIME DMA-BUFs
+  (toggleable via asahi_cached_vmap=1, default Y), eliminating ~10x slowdown
+  from non-cacheable write-combine reads (26.9ms -> ~2.6ms per 4K frame)
+
 * Sun Dec 27 2026 Brian Cappello <briancappello@gmail.com> 1.15.1-4
 - Add cross-platform evdi-cpu-optimizations.patch:
   - Skip unnecessary x86 drm_clflush_virt_range() on local non-imported dumb buffers

@@ -48,8 +48,9 @@ cleanup
 #   obj->base.import_attach: +240(obj)
 #   obj->vmapping: +408(obj)
 #   obj->vmap_is_iomem: +416(obj)
+#   obj->vmap_from_import_attach: +417(obj) (evdi 1.15.1-5+)
 #   attach->dmabuf->owner->name: +24(+88(+0(attach)))
-echo 'p:evdi_cpp_in evdi:copy_primary_pixels efb=%x1:x64 imp=+240(+192(%x1)):x64 owner=+24(+88(+0(+240(+192(%x1))))):string iomem=+416(+192(%x1)):u8 nr=%x4:s32 x1=+0(%x5):u16 y1=+2(%x5):u16 x2=+4(%x5):u16 y2=+6(%x5):u16' >> "${T}/kprobe_events"
+echo 'p:evdi_cpp_in evdi:copy_primary_pixels efb=%x1:x64 imp=+240(+192(%x1)):x64 owner=+24(+88(+0(+240(+192(%x1))))):string iomem=+416(+192(%x1)):u8 vmap_imp=+417(+192(%x1)):u8 nr=%x4:s32 x1=+0(%x5):u16 y1=+2(%x5):u16 x2=+4(%x5):u16 y2=+6(%x5):u16' >> "${T}/kprobe_events"
 echo 'r:evdi_cpp_out evdi:copy_primary_pixels ret=$retval:s32' >> "${T}/kprobe_events"
 
 EMIT_SYM="$(awk '$3 ~ /^evdi_emit_dirty_rects/ && $4 == "[evdi]" {print $3; exit}' /proc/kallsyms 2>/dev/null || true)"
@@ -105,6 +106,7 @@ with open(trace_path, "r", errors="replace") as f:
                 imported,
                 owner,
                 kv.get("iomem", "?"),
+                kv.get("vmap_imp", "?"),
                 kv.get("nr", "?"),
                 f"({kv.get('x1','?')},{kv.get('y1','?')})-({kv.get('x2','?')},{kv.get('y2','?')})",
             )
@@ -118,8 +120,8 @@ with open(trace_path, "r", errors="replace") as f:
 
 print(f"=== copy_primary_pixels breakdown ({secs:.1f}s) ===")
 for k, v in combo.most_common(20):
-    tid, core, imported, owner, iomem, nr, rect = k
-    print(f"  {v:4d}x tid={tid} core={core} imported={str(imported):<5} owner={owner:<10} iomem={iomem} in_nr={nr} rect={rect}")
+    tid, core, imported, owner, iomem, vmap_imp, nr, rect = k
+    print(f"  {v:4d}x tid={tid} core={core} imported={str(imported):<5} owner={owner:<10} iomem={iomem} vmap_imp={vmap_imp} in_nr={nr} rect={rect}")
 
 print("\n=== Per-TID latency, emitted rects, CPU placement ===")
 for tid in sorted(set(tid_lat_ms) | set(tid_cores)):
