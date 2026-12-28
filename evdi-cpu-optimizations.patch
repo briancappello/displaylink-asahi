@@ -416,7 +416,7 @@
 +	struct evdi_ubuf_slot *slot;
 +	bool slot_was_valid;
 +	bool sent_was_valid;
-+	bool do_clflush = evdi_needs_clflush(efb);
++	bool do_clflush __maybe_unused = evdi_needs_clflush(efb);
 +	const u32 full_row_mask =
 +		(DIV_ROUND_UP(max_x, EVDI_TILE_W) == 32) ?
 +		U32_MAX : (BIT(DIV_ROUND_UP(max_x, EVDI_TILE_W)) - 1);

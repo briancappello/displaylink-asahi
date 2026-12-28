@@ -225,7 +225,7 @@ PY
   echo "=== SYSTEM CONTEXT ==="
   echo "Date:       $(date -Iseconds)"
   echo "Kernel:     $(uname -r) (${ARCH}, PAGE_SIZE=$(getconf PAGE_SIZE))"
-  echo "CPU:        $(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/,"",$2); print $2; exit}')"
+  echo "CPU:        $(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/,"",$2); if (!seen[$2]++) { out = (out ? out " / " : "") $2 }} END{print out}')"
   echo "Compositor: ${COMP_NAME:-unknown} (PID ${COMP_PID:-none})"
   echo "DLM PID:    ${DLM_PID}"
   echo "EVDI ver:   $(cat /sys/devices/evdi/version 2>/dev/null || echo unknown)"
