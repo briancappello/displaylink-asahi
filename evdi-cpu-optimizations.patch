@@ -1,5 +1,5 @@
 --- a/module/evdi_drm_drv.h	2026-09-15 02:11:17.000000000 -0600
-+++ b/module/evdi_drm_drv.h	2026-12-28 13:34:46.572411995 -0700
++++ b/module/evdi_drm_drv.h	2026-12-28 13:55:58.503236089 -0700
 @@ -70,6 +70,7 @@
  #if defined(EVDI_HAVE_IOSYS_MAP) || defined(EVDI_HAVE_DMA_BUF_MAP)
  	bool vmap_is_iomem;
@@ -9,7 +9,7 @@
  	bool allow_sw_cursor_rect_updates;
  };
 --- a/module/evdi_fb.c	2026-09-15 02:11:17.000000000 -0600
-+++ b/module/evdi_fb.c	2026-12-28 13:34:46.568747689 -0700
++++ b/module/evdi_fb.c	2026-12-28 13:55:58.503451132 -0700
 @@ -244,7 +244,6 @@
  		return false;
  
@@ -19,7 +19,7 @@
  #endif
  
 --- a/module/evdi_gem.c	2026-09-15 02:11:17.000000000 -0600
-+++ b/module/evdi_gem.c	2026-12-28 13:34:46.572779329 -0700
++++ b/module/evdi_gem.c	2026-12-28 13:55:58.503787800 -0700
 @@ -72,10 +72,19 @@
  
  static bool evdi_drm_gem_object_use_import_attach(struct drm_gem_object *obj)
@@ -71,7 +71,7 @@
  	}
  
 --- a/module/evdi_painter.c	2026-09-15 02:11:17.000000000 -0600
-+++ b/module/evdi_painter.c	2026-12-28 13:34:46.569325858 -0700
++++ b/module/evdi_painter.c	2026-12-28 13:55:58.506277938 -0700
 @@ -26,6 +26,8 @@
  #include "evdi_cursor.h"
  #include "evdi_params.h"
@@ -81,7 +81,7 @@
  #include <linux/mutex.h>
  #include <linux/compiler.h>
  #include <linux/platform_device.h>
-@@ -95,12 +97,47 @@
+@@ -95,12 +97,51 @@
  #define I2C_ADDRESS_DDCCI 0x37
  #define DDCCI_TIMEOUT_MS 50
  
@@ -94,6 +94,8 @@
 +struct evdi_ubuf_slot {
 +	unsigned long ubuf_addr;
 +	bool valid;
++	bool has_cursor_overlay;
++	struct drm_clip_rect cursor_rect;
 +	u64 *hashes;
 +};
 +
@@ -107,6 +109,8 @@
 +	int total_tiles;
 +	int gen;
 +	bool sent_valid;
++	bool prev_sent_has_cursor;
++	struct drm_clip_rect prev_sent_cursor_rect;
 +	u64 *sent_hashes;
 +	struct evdi_ubuf_slot slots[EVDI_MAX_UBUF_SLOTS];
 +	int next_evict;
@@ -129,7 +133,7 @@
  	struct drm_clip_rect dirty_rects[MAX_DIRTS];
  	int num_dirts;
  	struct evdi_framebuffer *scanout_fb;
-@@ -177,71 +214,632 @@
+@@ -177,71 +218,729 @@
  	*count = 1;
  }
  
@@ -222,9 +226,11 @@
 +
 +	tc->gen = gen;
 +	tc->sent_valid = false;
++	tc->prev_sent_has_cursor = false;
 +	tc->next_evict = 0;
 +	for (i = 0; i < EVDI_MAX_UBUF_SLOTS; ++i) {
 +		tc->slots[i].valid = false;
++		tc->slots[i].has_cursor_overlay = false;
 +		tc->slots[i].ubuf_addr = 0;
 +	}
 +}
@@ -310,6 +316,7 @@
 +	tc->next_evict = (tc->next_evict + 1) % EVDI_MAX_UBUF_SLOTS;
 +	slot->ubuf_addr = ubuf_addr;
 +	slot->valid = false;
++	slot->has_cursor_overlay = false;
 +	return slot;
 +}
 +
@@ -353,10 +360,6 @@
 -		return -ENOMEM;
 +	if (rows <= 0 || byte_span <= 0)
 +		return 0;
-+
-+	/* Fast path: contiguous full-width band -> single copy_to_user(). */
-+	if (byte_span == fb->pitches[0] && fb->pitches[0] == buf_byte_stride) {
-+		size_t total_bytes = (size_t)byte_span * rows;
  
 -	for (y = 0; y < max_y; ++y) {
 -		const int src_offset = fb->offsets[0] + fb->pitches[0] * y;
@@ -368,6 +371,10 @@
 -		drm_memcpy_from_wc(&dst_mapping, &src_mapping, byte_span);
 -		if (copy_to_user(dst, dst_mapping.vaddr, byte_span)) {
 -			vfree(dst_mapping.vaddr);
++	/* Fast path: contiguous full-width band -> single copy_to_user(). */
++	if (byte_span == fb->pitches[0] && fb->pitches[0] == buf_byte_stride) {
++		size_t total_bytes = (size_t)byte_span * rows;
++
 +#if defined(CONFIG_X86)
 +		if (do_clflush)
 +			drm_clflush_virt_range((void *)src, total_bytes);
@@ -394,7 +401,7 @@
 -	vfree(dst_mapping.vaddr);
  	return 0;
 +}
-+
+ 
 +static int evdi_emit_dirty_rects(const struct evdi_tile_cache *tc,
 +				 struct drm_clip_rect *out_rects,
 +				 int max_out_rects)
@@ -463,6 +470,66 @@
 +	return count;
 +}
 +
++static void evdi_mark_rect_tiles(const struct evdi_tile_cache *tc,
++				 u32 *masks,
++				 const struct drm_clip_rect *r)
++{
++	int tx0 = r->x1 / EVDI_TILE_W;
++	int tx1 = DIV_ROUND_UP(r->x2, EVDI_TILE_W);
++	int ty0 = r->y1 / EVDI_TILE_H;
++	int ty1 = DIV_ROUND_UP(r->y2, EVDI_TILE_H);
++	u32 span_mask;
++	int ty;
++
++	if (tx1 <= tx0 || ty1 <= ty0)
++		return;
++	tx1 = min(tx1, tc->tiles_x);
++	ty1 = min(ty1, tc->tiles_y);
++	span_mask = ((tx1 - tx0) == 32) ?
++		    U32_MAX : ((BIT(tx1 - tx0) - 1) << tx0);
++	for (ty = ty0; ty < ty1; ++ty)
++		masks[ty] |= span_mask;
++}
++
++static bool evdi_blend_cursor_and_rect(struct evdi_cursor *cursor,
++				       struct evdi_framebuffer *efb,
++				       char __user *buffer,
++				       int buf_byte_stride,
++				       int max_x, int max_y,
++				       struct drm_clip_rect *out)
++{
++	int32_t cx, cy;
++	uint32_t cw, ch;
++	int x1, y1, x2, y2;
++	bool blended = false;
++
++	if (!cursor)
++		return false;
++
++	evdi_cursor_lock(cursor);
++	if (evdi_cursor_enabled(cursor)) {
++		evdi_cursor_position(cursor, &cx, &cy);
++		evdi_cursor_size(cursor, &cw, &ch);
++		x1 = clamp_t(int, cx, 0, max_x);
++		y1 = clamp_t(int, cy, 0, max_y);
++		x2 = clamp_t(int, cx + (int)cw, 0, max_x);
++		y2 = clamp_t(int, cy + (int)ch, 0, max_y);
++		if (evdi_cursor_compose_and_copy(cursor, efb, buffer,
++						 buf_byte_stride))
++			EVDI_ERROR("Failed to blend cursor\n");
++		else if (x2 > x1 && y2 > y1) {
++			out->x1 = x1;
++			out->y1 = y1;
++			out->x2 = x2;
++			out->y2 = y2;
++			blended = true;
++		}
++	}
++	evdi_cursor_unlock(cursor);
++
++	return blended;
++}
++
 +static int copy_primary_pixels_diff_tiles(struct evdi_painter *painter,
 +					  struct evdi_framebuffer *efb,
 +					  char __user *buffer,
@@ -470,6 +537,8 @@
 +					  int num_rects,
 +					  struct drm_clip_rect *rects,
 +					  int max_x, int max_y,
++					  bool cursor_events_enabled,
++					  struct evdi_cursor *cursor,
 +					  int max_out_rects,
 +					  int *out_num_rects)
 +{
@@ -478,6 +547,8 @@
 +	struct evdi_ubuf_slot *slot;
 +	bool slot_was_valid;
 +	bool sent_was_valid;
++	bool cur_has_cursor = false;
++	struct drm_clip_rect cur_cursor_rect = { 0 };
 +	bool do_clflush __maybe_unused = evdi_needs_clflush(efb);
 +	const u32 full_row_mask =
 +		(DIV_ROUND_UP(max_x, EVDI_TILE_W) == 32) ?
@@ -507,22 +578,8 @@
 +			tc->check_masks[ty] = full_row_mask;
 +	} else {
 +		memset(tc->check_masks, 0, tc->tiles_y * sizeof(u32));
-+		for (r = 0; r < num_rects; ++r) {
-+			int tx0 = rects[r].x1 / EVDI_TILE_W;
-+			int tx1 = DIV_ROUND_UP(rects[r].x2, EVDI_TILE_W);
-+			int ty0 = rects[r].y1 / EVDI_TILE_H;
-+			int ty1 = DIV_ROUND_UP(rects[r].y2, EVDI_TILE_H);
-+			u32 span_mask;
-+
-+			if (tx1 <= tx0 || ty1 <= ty0)
-+				continue;
-+			tx1 = min(tx1, tc->tiles_x);
-+			ty1 = min(ty1, tc->tiles_y);
-+			span_mask = ((tx1 - tx0) == 32) ?
-+				    U32_MAX : ((BIT(tx1 - tx0) - 1) << tx0);
-+			for (ty = ty0; ty < ty1; ++ty)
-+				tc->check_masks[ty] |= span_mask;
-+		}
++		for (r = 0; r < num_rects; ++r)
++			evdi_mark_rect_tiles(tc, tc->check_masks, &rects[r]);
 +
 +		/* Keep ping-pong ubuf coherent if prior frames sent partial rects. */
 +		for (ty = 0; ty < tc->tiles_y; ++ty) {
@@ -535,6 +592,28 @@
 +				    tc->sent_hashes[base + tx])
 +					tc->check_masks[ty] |= BIT(tx);
 +			}
++		}
++	}
++
++	/*
++	 * If copy_cursor_pixels() blended a software cursor onto this ubuf
++	 * on its prior use, force those 1-4 tiles to re-copy clean primary
++	 * FB pixels so no stale cursor pixels survive in ubuf.
++	 */
++	if (slot_was_valid && slot->has_cursor_overlay) {
++		int tx0 = slot->cursor_rect.x1 / EVDI_TILE_W;
++		int tx1 = min(DIV_ROUND_UP(slot->cursor_rect.x2, EVDI_TILE_W),
++			      tc->tiles_x);
++		int ty0 = slot->cursor_rect.y1 / EVDI_TILE_H;
++		int ty1 = min(DIV_ROUND_UP(slot->cursor_rect.y2, EVDI_TILE_H),
++			      tc->tiles_y);
++
++		evdi_mark_rect_tiles(tc, tc->check_masks, &slot->cursor_rect);
++		for (ty = ty0; ty < ty1; ++ty) {
++			int base = ty * tc->tiles_x;
++
++			for (tx = tx0; tx < tx1; ++tx)
++				slot->hashes[base + tx] ^= 1ULL;
 +		}
 +	}
 +
@@ -639,8 +718,23 @@
 +		}
 +	}
 +
++	if (!cursor_events_enabled)
++		cur_has_cursor = evdi_blend_cursor_and_rect(
++			cursor, efb, buffer, buf_byte_stride,
++			max_x, max_y, &cur_cursor_rect);
++
++	if (tc->prev_sent_has_cursor)
++		evdi_mark_rect_tiles(tc, tc->dirty_masks,
++				     &tc->prev_sent_cursor_rect);
++	if (cur_has_cursor)
++		evdi_mark_rect_tiles(tc, tc->dirty_masks, &cur_cursor_rect);
++
 +	slot->valid = true;
++	slot->has_cursor_overlay = cur_has_cursor;
++	slot->cursor_rect = cur_cursor_rect;
 +	tc->sent_valid = true;
++	tc->prev_sent_has_cursor = cur_has_cursor;
++	tc->prev_sent_cursor_rect = cur_cursor_rect;
 +
 +	*out_num_rects = evdi_emit_dirty_rects(tc, rects, max_out_rects);
 +	return 0;
@@ -740,7 +834,7 @@
 +				return -EFAULT;
 +		}
 +	}
- 
++
 +	return 0;
  }
  #endif
@@ -755,8 +849,10 @@
 -			       int const max_y)
 +			       int const max_y,
 +			       bool cursor_events_enabled,
++			       struct evdi_cursor *cursor,
 +			       int max_out_rects,
-+			       int *out_num_rects)
++			       int *out_num_rects,
++			       bool *cursor_handled)
  {
 -	struct drm_framebuffer *fb = &efb->base;
  	struct drm_clip_rect *r;
@@ -764,6 +860,7 @@
  
  	EVDI_CHECKPT();
 +	*out_num_rects = num_rects;
++	*cursor_handled = false;
  
  #if defined(EVDI_HAVE_IOSYS_MAP) && defined(CONFIG_X86)
 -	if (efb->is_from_xe)
@@ -785,13 +882,17 @@
 -		const int dst_offset = buf_byte_stride * r->y1 + byte_offset;
 -		char __user *dst = buffer + dst_offset;
 -		int y = r->y2 - r->y1;
-+	if (evdi_diff_tiles && cursor_events_enabled) {
++	if (evdi_diff_tiles) {
 +		int diff_err = copy_primary_pixels_diff_tiles(
 +			painter, efb, buffer, buf_byte_stride,
 +			num_rects, rects, max_x, max_y,
++			cursor_events_enabled, cursor,
 +			max_out_rects, out_num_rects);
-+		if (diff_err != -ENOMEM)
++		if (diff_err != -ENOMEM) {
++			if (diff_err == 0)
++				*cursor_handled = true;
 +			return diff_err;
++		}
 +	} else if (painter->tile_cache) {
 +		atomic_inc(&painter->tile_cache_gen);
 +	}
@@ -800,7 +901,7 @@
  		/* rect size may correspond to previous resolution */
  		if (max_x < r->x2 || max_y < r->y2) {
  			EVDI_WARN("Rect size beyond expected dimensions\n");
-@@ -251,16 +849,9 @@
+@@ -251,16 +950,9 @@
  		EVDI_VERBOSE("copy rect %d,%d-%d,%d\n", r->x1, r->y1, r->x2,
  			     r->y2);
  
@@ -820,7 +921,7 @@
  	}
  
  	return 0;
-@@ -844,6 +1435,7 @@
+@@ -844,6 +1536,7 @@
  				       bits_per_pixel,
  				       pixel_format);
  	painter->needs_full_modeset = false;
@@ -828,7 +929,7 @@
  }
  
  static void evdi_painter_events_cleanup(struct evdi_painter *painter)
-@@ -1084,6 +1676,7 @@
+@@ -1084,6 +1777,7 @@
  
  	painter->was_update_requested = false;
  	evdi->cursor_events_enabled = false;
@@ -836,16 +937,17 @@
  
  	painter_unlock(painter);
  
-@@ -1145,6 +1738,8 @@
+@@ -1145,6 +1839,9 @@
  	struct drm_pending_vblank_event *vblank = NULL;
  	int err;
  	int ret;
 +	int max_out_rects;
 +	int out_num_rects = 0;
++	bool cursor_handled = false;
  	struct dma_buf_attachment *import_attach;
  
  	EVDI_CHECKPT();
-@@ -1159,6 +1754,8 @@
+@@ -1159,6 +1856,8 @@
  		return -EINVAL;
  	}
  
@@ -854,7 +956,7 @@
  	if (!painter)
  		return -ENODEV;
  
-@@ -1226,12 +1823,6 @@
+@@ -1226,12 +1925,6 @@
  		goto err_fb;
  	}
  
@@ -867,7 +969,7 @@
  	import_attach = efb->obj->base.import_attach;
  	if (import_attach) {
  		ret = dma_buf_begin_cpu_access(import_attach->dmabuf,
-@@ -1242,13 +1833,20 @@
+@@ -1242,23 +1935,41 @@
  		}
  	}
  
@@ -881,16 +983,21 @@
  				  dirty_rects,
  				  cmd->buf_width,
 -				  cmd->buf_height);
+-	if (err == 0 && !evdi->cursor_events_enabled)
 +				  cmd->buf_height,
 +				  evdi->cursor_events_enabled,
++				  evdi->cursor,
 +				  max_out_rects,
-+				  &out_num_rects);
-+	mutex_unlock(&painter->copy_lock);
-+
- 	if (err == 0 && !evdi->cursor_events_enabled)
++				  &out_num_rects,
++				  &cursor_handled);
++	if (err == 0 && !evdi->cursor_events_enabled && !cursor_handled)
  		copy_cursor_pixels(efb,
  				   cmd->buffer,
-@@ -1259,6 +1857,16 @@
+ 				   cmd->buf_byte_stride,
+ 				   evdi->cursor);
++	mutex_unlock(&painter->copy_lock);
+ 
+ 	if (import_attach)
  		dma_buf_end_cpu_access(import_attach->dmabuf,
  				       DMA_FROM_DEVICE);
  
@@ -907,7 +1014,7 @@
  err_fb:
  	evdi_send_vblank(crtc, vblank);
  
-@@ -1401,6 +2009,8 @@
+@@ -1401,6 +2112,8 @@
  	dev->painter = kzalloc_obj(*dev->painter, GFP_KERNEL);
  	if (dev->painter) {
  		mutex_init(&dev->painter->lock);
@@ -916,7 +1023,7 @@
  		dev->painter->edid = NULL;
  		dev->painter->edid_length = 0;
  		dev->painter->needs_full_modeset = true;
-@@ -1447,6 +2057,15 @@
+@@ -1447,6 +2160,15 @@
  
  	painter->drm_device = NULL;
  	painter_unlock(painter);
@@ -932,7 +1039,7 @@
  	kfree(painter);
  }
  
-@@ -1477,8 +2096,10 @@
+@@ -1477,8 +2199,10 @@
  
  void evdi_painter_force_full_modeset(struct evdi_painter *painter)
  {
@@ -945,7 +1052,7 @@
  
  static struct drm_pending_event *create_ddcci_data_event(struct i2c_msg *msg)
 --- a/module/evdi_params.c	2026-09-15 02:11:17.000000000 -0600
-+++ b/module/evdi_params.c	2026-12-28 13:34:46.572641620 -0700
++++ b/module/evdi_params.c	2026-12-28 13:55:58.505340892 -0700
 @@ -15,6 +15,9 @@
  
  unsigned int evdi_loglevel __read_mostly = EVDI_LOGLEVEL_INFO;
@@ -973,7 +1080,7 @@
 +		 "Use cached PAGE_KERNEL vmap for coherent Apple Silicon asahi PRIME buffers (default: Y)");
 +
 --- a/module/evdi_params.h	2026-09-15 02:11:17.000000000 -0600
-+++ b/module/evdi_params.h	2026-12-28 13:34:46.572531162 -0700
++++ b/module/evdi_params.h	2026-12-28 13:55:58.505537893 -0700
 @@ -11,5 +11,8 @@
  
  extern unsigned int evdi_loglevel;

@@ -4,7 +4,7 @@
 
 DAEMON_VERSION := 6.4.0-22
 VERSION        := 1.15.1
-RELEASE        := 5
+RELEASE        := 6
 
 #
 # Dependencies

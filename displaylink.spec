@@ -1,6 +1,6 @@
 %{!?_daemon_version:%global _daemon_version 6.4.0-22}
 %{!?_version:%global _version 1.15.1}
-%{!?_release:%global _release 5}
+%{!?_release:%global _release 6}
 
 # Disable RPATH since DisplayLinkManager contains this.
 # Fedora 35 enforces this check and will stop rpmbuild from
@@ -283,6 +283,12 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
+* Mon Dec 28 2026 Brian Cappello <briancappello@gmail.com> 1.15.1-6
+- Enable band-streaming tile diffing (diff_tiles=1) even when
+  cursor_events_enabled=false (e.g. DisplayLinkManager on card0 in dual-4K
+  setups), atomically blending software cursors and invalidating only the
+  1-4 cursor tiles per frame (~10x faster on card0: 29.7ms -> ~2.6ms)
+
 * Mon Dec 28 2026 Brian Cappello <briancappello@gmail.com> 1.15.1-5
 - Use cached PAGE_KERNEL vmap for coherent Apple Silicon asahi PRIME DMA-BUFs
   (toggleable via asahi_cached_vmap=1, default Y), eliminating ~10x slowdown
