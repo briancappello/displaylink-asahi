@@ -1,170 +1,56 @@
-# DisplayLink RPM
+# DisplayLink RPM (Fedora Asahi Patchset)
 
-[![Build Status](https://github.com/displaylink-rpm/displaylink-rpm/actions/workflows/buildcheck.yml/badge.svg)](https://github.com/displaylink-rpm/displaylink-rpm/actions/workflows/buildcheck.yml)
-[![Build Status](https://github.com/displaylink-rpm/displaylink-rpm/actions/workflows/rawhidebuilds.yml/badge.svg)](https://github.com/displaylink-rpm/displaylink-rpm/actions/workflows/rawhidebuilds.yml)
+Fork of [displaylink-rpm/displaylink-rpm](https://github.com/displaylink-rpm/displaylink-rpm) carrying Apple Silicon / Fedora Asahi sleep-wake recovery fixes:
 
-This is the recipe for building the [DisplayLink driver][displaylink]
-in a RPM package for Fedora, CentOS Stream, Rocky Linux and AlmaLinux OS. This driver supports the following
-device families:
+- **`displaylink-driver.service`**: `DefaultDependencies=no` (prevents systemd from tearing down the service during suspend/resume) and `KillSignal=SIGKILL` (`DisplayLinkManager` ignores `SIGTERM`/`SIGABRT`).
+- **`displaylink-sleep-extractor.sh`**: replaces upstream's fragile `PmMessagesPort` named-pipe IPC with a direct `systemctl stop`/`start` + `udevadm trigger` hook guarded by `/run/displaylink-suspending`.
+- **`displaylink-udev-extractor.sh`**: guards `stop_service()` against `/run/displaylink-suspending` so transient xHCI disconnects on wake do not kill the daemon (deferring to upstream's `displaylink-udev-script.patch` for `udev.sh` syntax/exit fixes).
+- **`displaylink-reset.sh`**: manual recovery script (`sudo ./displaylink-reset.sh`) if displays fail to come back after wake.
+- **`Makefile`**: adds `make install` and fixes the `.github_evdi` RPM filename pattern.
 
-- DL-7xxx
-- DL-6xxx
-- DL-5xxx
-- DL-41xx
-- DL-3xxx
+For general upstream documentation (Secure Boot/MOK enrollment, hardware quirks, etc.), see [displaylink-rpm/displaylink-rpm](https://github.com/displaylink-rpm/displaylink-rpm).
 
-The package includes the Open Source [evdi][evdi] library.
+## Build and Install
 
-Packages get automatically built by GitHub Actions and get uploaded to
-[GitHub releases][releases].
+Ensure `dkms`, `kernel-16k-devel`, `rpm-build`, `gcc-c++`, `libdrm-devel`, and `make` are installed, then run:
 
-[displaylink]: http://www.displaylink.com/
-[evdi]: https://github.com/DisplayLink/evdi
-[releases]: https://github.com/displaylink-rpm/displaylink-rpm/releases
-
-## Usage
-
-> NOTE: Now buildable cleanly via .spec file (in mock f.e.). Download files
-> via `make srpm`.
-
-In order to create the driver rpm package you can run the command `make` from
-within the checked out directory. The Makefile should download the files needed
-for you and create an RPM.
-
-A default `make` will use the evdi driver that is bundled with the Displaylink
-driver package. If you need to use a newer released version from the evdi Github
-repo and it is not currently present in the Displaylink driver package, you can
-do so by running:
-
-```bash
-make github-release
+```shell
+make install
 ```
 
-### Secure boot on Fedora
+This runs `make rpm-github` (building `aarch64/displaylink-<VERSION>-<RELEASE>.github_evdi.aarch64.rpm` using the tagged `DisplayLink/evdi` release) and installs/upgrades it via `sudo dnf install`.
 
-To use displaylink-rpm and the evdi kernel module with secure boot enabled on
-Fedora you need to sign the module with an enrolled Machine Owner Key (MOK).
+## Keeping It Installed Across Fedora Kernel Bumps
 
-Before continue please verify if Secure boot is enabled on your system:
-`mokutil --sb-state`
+### Routine kernel updates (automatic via DKMS)
 
-If the answer is yes, please continue with the below guide, 
-otherwise enrolled of MOK is not required and you can ignore this instruction.
+`displaylink` registers `evdi/<VERSION>-<RELEASE>` with DKMS. Whenever `dnf upgrade` installs a new `kernel-16k` (together with `kernel-16k-devel`), DKMS automatically rebuilds and signs `evdi.ko.xz` for the new kernel.
 
-From DKMS version [3.0.4](https://github.com/dell/dkms/releases/tag/v3.0.4) there is no need to create MOK manually,
-DKMS during installation generates its own key that needs to be enrolled only once by the user. 
+Verify the module is built for your running kernel:
 
-To enroll the key please follow this instruction:
-
-1. Install mokutil and dkms tool from repository `sudo dnf install mokutil dkms`.
-2. Import the key by executing `mokutil --import /var/lib/dkms/mok.pub` and follow the instruction enrollment instruction available on [DKMS github page](https://github.com/dell/dkms?tab=readme-ov-file#secure-boot) (system reboot will be required).
-3. After system reboot execute `sudo dkms autoinstall` command in order to build and sign evdi module by MOK.
-4. Now evdi modul should be signed and ready to use (hdmi and/or dvi ports on your docking station should work). You can verify that by executing `sudo dkms status` or `sudo systemctl status displaylink-driver.service`.
-
-## Hardware-specific behavior
-
-### Dell D6000
-
-When used with the Dell D6000 docking station, DisplayLink 5.1.26 regularly
-loses communication with attached monitors, causing them to go blank and enter
-power-saving mode.  At the time the monitors blank, the kernel logs two error
-messages:
-
-``` bash
-kernel: usb <xxx>: Disable of device-initiated U1 failed.
-kernel: usb <xxx>: Disable of device-initiated U2 failed.
+```shell
+dkms status
+modinfo evdi
 ```
 
-To [work around this issue][workaround], disable power management for the audio
-device by commenting out a line in `/etc/pulse/default.pa`:
+### When a major kernel bump breaks `evdi` compilation
 
-``` bash
-### Automatically suspend sinks/sources that become idle for too long
-# load-module module-suspend-on-idle
+If `dkms status` shows `evdi` failed to build for a new kernel (check `/var/log/displaylink/displaylink.log` or `/var/lib/dkms/evdi/*/build/make.log`):
+
+1. **Rebase onto upstream `displaylink-rpm`** to pick up newer DisplayLinkManager and `evdi` releases:
+   ```shell
+   git fetch origin
+   git rebase origin/master
+   ```
+2. **Or bump `evdi` directly** if a newer [DisplayLink/evdi](https://github.com/DisplayLink/evdi/releases) tag is out before `displaylink-rpm` updates:
+   - Update `VERSION` (and `RELEASE`) in `Makefile` and `displaylink.spec`, then run `make install`.
+   - If the fix is only on `DisplayLink/evdi` `main` (unreleased), build with `make rawhide` and install the resulting RPM in `aarch64/`.
+3. **Confirm DKMS built the module** for the new kernel with `dkms status`.
+
+## Manual Wake Recovery
+
+If external displays stay dark after resume:
+
+```shell
+sudo ./displaylink-reset.sh
 ```
-
-[workaround]: https://displaylink.org/forum/showpost.php?p=85116
-
-## Development Builds
-
-Generally we want to track the current stable release of the evdi library.
-However, Fedora kernels are often much newer than those officially supported by
-that release and it is not uncommon for a new kernel to completely break the
-build. This can leave you in a situation where you cannot upgrade your kernel
-without sacrificing your displaylink devices. This is not great if the new
-kernel has important security or performance fixes.
-
-The evdi developers use the `main` branch as their main branch for all changes.
-
-To pull the latest code from the `main` branch and use it to build, do the
-following:
-
-``` bash
-make main
-
-make github-release
-```
-
-Of course this `main` branch will also include some experimental and less
-tested changes that may break things in other unexpected ways. So you should
-prefer the mainline build if it works, but if it breaks, you have the option of
-making a `main` build.
-
-If you are using Fedora Rawhide, you can create a build which will automatically
-download from the `main` branch and build by running:
-
-``` bash
-make rawhide
-```
-
-> In the past, code in the `main` branch would be tagged and that version is what
-> would be included in the Displaylink driver package.
->
-> Recently, we are seeing newer changes appear in the Displaylink driver package
-> without the evdi library version being changed. This has created some confusion
-> and difficulty when it comes to maintenance updates.
->
-> The evdi folks have [acknowledged this issue][roadmap_discussion] and are
-> working on making the process more transparent.
-
-[roadmap_discussion]: https://github.com/DisplayLink/evdi/issues/309#issuecomment-979831346
-
-## Contributing
-
-The easiest way to contribute with the package is to fork it and send
-a pull request in GitHub.
-
-There are two main kind of contributions: either a new upstream
-version is released or a modification in the packaging is proposed.
-
-There is a variable called `RELEASE` for packaging purposes. That
-variable should be set to 1 when contributing a new upstream version
-release, and incremented in one when adding any other functionality to
-the specfile for the same upstream version.
-
-### New Upstream release
-
-From time to time, DisplayLink will update their driver. We try to do
-so, but for that we usually rely on pull requests.
-
-We manage three different upstream numbers for versioning:
-
-1. evdi kernel driver version
-2. DisplayLinkManager daemon and libraries version
-3. Download ID number from DisplayLink (for automatic zip retrieval)
-
-These variables need to be changed in the following places:
-
-- Makefile
-  - `DAEMON_VERSION` is the DisplayLinkManager version
-  - `VERSION` is currently the evdi driver version
-  - `DOWNLOAD_ID` is the `?download_id=` query parameter in
-    DisplayLink website to download the zip
-
-Also, please update the changelog at the bottom of the
-displaylink.spec file.
-
-### Packaging change
-
-When changing a packaging rule, please increment the `RELEASE`
-variable by one in displaylink.spec
