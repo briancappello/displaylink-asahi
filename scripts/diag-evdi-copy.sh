@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+#
+# scripts/diag-evdi-copy.sh — inspect EVDI copy_primary_pixels() buffer origin,
+# memory attributes, dirty rects, emitted rect counts, CPU cluster placement,
+# and per-call latency via ftrace kprobes.
+#
+# Usage:
+#   sudo ./scripts/diag-evdi-copy.sh [seconds]   # default: 3s
+#
+
+set -euo pipefail
+
+SECS="${1:-3}"
+
+if [[ $EUID -ne 0 ]]; then
+  echo "This script must be run as root (sudo)." >&2
+  exit 1
+fi
+
+ARCH="$(uname -m)"
+if [[ "${ARCH}" != "aarch64" ]]; then
+  echo "NOTE: Struct offsets in this script are calibrated for aarch64 evdi 1.15.1-4." >&2
+fi
+
+T="/sys/kernel/tracing"
+if [[ ! -w "${T}/kprobe_events" ]]; then
+  echo "ERROR: ${T}/kprobe_events is not writable." >&2
+  exit 1
+fi
+
+cleanup() {
+  for ev in evdi_cpp_in evdi_cpp_out evdi_emit_out; do
+    if [[ -w "${T}/events/kprobes/${ev}/enable" ]]; then
+      echo 0 > "${T}/events/kprobes/${ev}/enable" || true
+    fi
+    if grep -q "${ev}" "${T}/kprobe_events" 2>/dev/null; then
+      echo "-:${ev}" >> "${T}/kprobe_events" || true
+    fi
+  done
+}
+trap cleanup EXIT
+
+cleanup
+
+# Offsets verified from aarch64 evdi.ko (1.15.1-4):
+#   copy_primary_pixels(painter=%x0, efb=%x1, buf=%x2, stride=%x3, nr=%x4, rects=%x5, max_x=%x6, max_y=%x7)
+#   efb->obj: +192(%x1)
+#   obj->base.import_attach: +240(obj)
+#   obj->vmapping: +408(obj)
+#   obj->vmap_is_iomem: +416(obj)
+#   attach->dmabuf->owner->name: +24(+88(+0(attach)))
+echo 'p:evdi_cpp_in evdi:copy_primary_pixels efb=%x1:x64 imp=+240(+192(%x1)):x64 owner=+24(+88(+0(+240(+192(%x1))))):string iomem=+416(+192(%x1)):u8 nr=%x4:s32 x1=+0(%x5):u16 y1=+2(%x5):u16 x2=+4(%x5):u16 y2=+6(%x5):u16' >> "${T}/kprobe_events"
+echo 'r:evdi_cpp_out evdi:copy_primary_pixels ret=$retval:s32' >> "${T}/kprobe_events"
+
+EMIT_SYM="$(awk '$3 ~ /^evdi_emit_dirty_rects/ && $4 == "[evdi]" {print $3; exit}' /proc/kallsyms 2>/dev/null || true)"
+if [[ -n "${EMIT_SYM}" ]]; then
+  echo "r:evdi_emit_out evdi:${EMIT_SYM} out=\$retval:s32" >> "${T}/kprobe_events" 2>/dev/null || true
+fi
+
+: > "${T}/trace"
+echo 1 > "${T}/events/kprobes/evdi_cpp_in/enable"
+echo 1 > "${T}/events/kprobes/evdi_cpp_out/enable"
+[[ -w "${T}/events/kprobes/evdi_emit_out/enable" ]] && echo 1 > "${T}/events/kprobes/evdi_emit_out/enable"
+
+echo "Sampling copy_primary_pixels for ${SECS}s..." >&2
+sleep "${SECS}"
+
+echo 0 > "${T}/events/kprobes/evdi_cpp_in/enable"
+echo 0 > "${T}/events/kprobes/evdi_cpp_out/enable"
+[[ -w "${T}/events/kprobes/evdi_emit_out/enable" ]] && echo 0 > "${T}/events/kprobes/evdi_emit_out/enable"
+
+python3 - "${T}/trace" "${SECS}" <<'PY'
+import collections, re, statistics, sys
+
+trace_path = sys.argv[1]
+secs = float(sys.argv[2])
+
+combo = collections.Counter()
+tid_in_ts = {}
+tid_lat_ms = collections.defaultdict(list)
+tid_out_rects = collections.defaultdict(collections.Counter)
+tid_efbs = collections.defaultdict(set)
+tid_cores = collections.defaultdict(collections.Counter)
+
+line_re = re.compile(r"-(\d+)\s+\[(\d+)\]\s+\S+\s+([0-9.]+):\s+(\w+):\s+(.*)")
+
+with open(trace_path, "r", errors="replace") as f:
+    for line in f:
+        m = line_re.search(line)
+        if not m:
+            continue
+        tid, cpu, ts_s, ev, rest = m.group(1), int(m.group(2)), float(m.group(3)), m.group(4), m.group(5)
+        kv = dict(re.findall(r'(\w+)=("[^"]*"|\S+)', rest))
+        if ev == "evdi_cpp_in":
+            tid_in_ts[tid] = ts_s
+            tid_efbs[tid].add(kv.get("efb", "?"))
+            core = "P" if cpu >= 4 else "E"
+            tid_cores[tid][f"{core}(cpu{cpu})"] += 1
+            imp = kv.get("imp", "0x0")
+            imported = imp != "0x0"
+            owner = kv.get("owner", "").strip('"') if imported else "local"
+            key = (
+                tid,
+                core,
+                imported,
+                owner,
+                kv.get("iomem", "?"),
+                kv.get("nr", "?"),
+                f"({kv.get('x1','?')},{kv.get('y1','?')})-({kv.get('x2','?')},{kv.get('y2','?')})",
+            )
+            combo[key] += 1
+        elif ev == "evdi_cpp_out":
+            t0 = tid_in_ts.pop(tid, None)
+            if t0 is not None:
+                tid_lat_ms[tid].append((ts_s - t0) * 1000.0)
+        elif ev == "evdi_emit_out":
+            tid_out_rects[tid][kv.get("out", "?")] += 1
+
+print(f"=== copy_primary_pixels breakdown ({secs:.1f}s) ===")
+for k, v in combo.most_common(20):
+    tid, core, imported, owner, iomem, nr, rect = k
+    print(f"  {v:4d}x tid={tid} core={core} imported={str(imported):<5} owner={owner:<10} iomem={iomem} in_nr={nr} rect={rect}")
+
+print("\n=== Per-TID latency, emitted rects, CPU placement ===")
+for tid in sorted(set(tid_lat_ms) | set(tid_cores)):
+    lats = tid_lat_ms[tid]
+    if lats:
+        med = statistics.median(lats)
+        avg = statistics.mean(lats)
+        p95 = sorted(lats)[int(0.95 * (len(lats) - 1))]
+        lat_str = f"calls={len(lats)} ({len(lats)/secs:.1f} fps) avg={avg:.2f}ms med={med:.2f}ms p95={p95:.2f}ms"
+    else:
+        lat_str = "calls=0"
+    out_str = ", ".join(f"{r}rects:{n}x" for r, n in tid_out_rects[tid].most_common(5)) or "n/a"
+    core_str = ", ".join(f"{c}:{n}" for c, n in tid_cores[tid].most_common(4))
+    print(f"  TID {tid}: {lat_str} | distinct_efbs={len(tid_efbs[tid])}")
+    print(f"    emitted: {out_str}")
+    print(f"    cores:   {core_str}")
+PY
