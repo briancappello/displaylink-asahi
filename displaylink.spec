@@ -42,6 +42,7 @@ Source9:  evdi.conf
 
 Patch0:   displaylink-udev-script.patch
 Patch1:   evdi-cpu-optimizations.patch
+Patch2:   evdi-linux-7.4-compat.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  libdrm-devel
@@ -102,6 +103,7 @@ cd evdi-%{version}
 %if !0%{?_rawhide}
 # Add any patches here
 patch --no-backup-if-mismatch -p1 < %{PATCH1}
+patch --no-backup-if-mismatch -p1 < %{PATCH2}
 %endif
 
 sed -i 's/\r//' README.md

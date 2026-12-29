@@ -289,7 +289,7 @@ else
     perf record -F 999 -p "${DLM_PID}" -g -o "${PERF_DATA}" -- sleep "${SAMPLE_SECS}" >> "${OUT}" 2>&1 || true
     perf report -i "${PERF_DATA}" --stdio --no-children --no-call-graph --percent-limit 0.5 2>&1 | head -n 120 >> "${OUT}" || true
   else
-    echo "perf not installed — install linux-tools / perf to capture symbol hotspots." >> "${OUT}"
+    echo "perf not installed — install perf (Fedora: sudo dnf install perf) or linux-tools to capture symbol hotspots." >> "${OUT}"
   fi
 fi
 

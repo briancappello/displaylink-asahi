@@ -20,7 +20,7 @@
  
 --- a/module/evdi_gem.c	2026-09-15 02:11:17.000000000 -0600
 +++ b/module/evdi_gem.c	2026-12-28 13:55:58.503787800 -0700
-@@ -72,10 +72,19 @@
+@@ -72,10 +72,22 @@
  
  static bool evdi_drm_gem_object_use_import_attach(struct drm_gem_object *obj)
  {
@@ -34,20 +34,23 @@
 +	if (strcmp(owner, "amdgpu") == 0)
 +		return false;
 +#if defined(CONFIG_ARM64)
-+	if (evdi_asahi_cached_vmap && strcmp(owner, "asahi") == 0)
++	if (evdi_asahi_cached_vmap &&
++	    (strcmp(owner, "asahi") == 0 ||
++	     strcmp(owner, "aurora") == 0 ||
++	     strcmp(owner, "drm_aurora") == 0))
 +		return false;
 +#endif
 +	return true;
  }
  
  uint32_t evdi_gem_object_handle_lookup(struct drm_file *filp,
-@@ -390,3 +399,5 @@
+@@ -390,3 +402,5 @@
  		obj->vmap_is_iomem = map.is_iomem;
 +		obj->vmap_from_import_attach = true;
  #else
 +		obj->vmap_from_import_attach = true;
  		obj->vmapping = dma_buf_vmap(obj->base.import_attach->dmabuf);
-@@ -410,6 +421,10 @@
+@@ -410,6 +424,10 @@
  {
 -	if (evdi_drm_gem_object_use_import_attach(&obj->base)) {
 +	if (obj->vmap_from_import_attach && !obj->vmapping) {
@@ -59,7 +62,7 @@
  		struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
  
  		if (obj->vmap_is_iomem)
-@@ -436,6 +451,7 @@
+@@ -436,6 +454,7 @@
  		dma_buf_vunmap(obj->base.import_attach->dmabuf, obj->vmapping);
  #endif
  		obj->vmapping = NULL;
@@ -1074,7 +1077,7 @@
 +
 +module_param_named(asahi_cached_vmap, evdi_asahi_cached_vmap, bool, 0644);
 +MODULE_PARM_DESC(asahi_cached_vmap,
-+		 "Use cached PAGE_KERNEL vmap for coherent Apple Silicon asahi PRIME buffers (default: Y)");
++		 "Use cached PAGE_KERNEL vmap for coherent Apple Silicon asahi/aurora PRIME buffers (default: Y)");
 +
 --- a/module/evdi_params.h	2026-09-15 02:11:17.000000000 -0600
 +++ b/module/evdi_params.h	2026-12-28 13:55:58.505537893 -0700
@@ -1087,3 +1090,56 @@
 +extern bool evdi_asahi_cached_vmap;
  
  #endif /* EVDI_PARAMS_H */
+--- a/module/evdi_platform_dev.c	2026-09-15 02:11:17.000000000 -0600
++++ b/module/evdi_platform_dev.c	2026-12-29 05:10:00.000000000 -0700
+@@ -53,6 +53,26 @@
+ 	EVDI_INFO("Evdi platform_device destroy\n");
+ }
+ 
++/*
++ * Emit a unique OF_FULLNAME=/evdi.<id> in each platform device's uevent so
++ * libdrm's drmGetDevices2() distinguishes evdi.0, evdi.1, ... instead of
++ * collapsing all secondary DisplayLink cards into a single "evdi" device.
++ */
++#if KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE
++static int evdi_platform_dev_uevent(const struct device *dev,
++				    struct kobj_uevent_env *env)
++#else
++static int evdi_platform_dev_uevent(struct device *dev,
++				    struct kobj_uevent_env *env)
++#endif
++{
++	return add_uevent_var(env, "OF_FULLNAME=/%s", dev_name(dev));
++}
++
++static const struct device_type evdi_platform_dev_type = {
++	.uevent = evdi_platform_dev_uevent,
++};
++
+ int evdi_platform_device_probe(struct platform_device *pdev)
+ {
+ 	struct drm_device *dev;
+@@ -70,6 +90,7 @@
+ 	#endif
+ #endif
+ 
++	pdev->dev.type = &evdi_platform_dev_type;
+ 	dev = evdi_drm_device_create(&pdev->dev);
+ 	if (IS_ERR_OR_NULL(dev))
+ 		goto err_free;
+@@ -80,6 +101,7 @@
+ 	return PTR_ERR_OR_ZERO(dev);
+ 
+ err_free:
++	pdev->dev.type = NULL;
+ 	kfree(data);
+ 	return PTR_ERR_OR_ZERO(dev);
+ }
+@@ -95,6 +117,7 @@
+ 	EVDI_CHECKPT();
+ 
+ 	evdi_drm_device_remove(data->drm_dev);
++	pdev->dev.type = NULL;
+ 	kfree(data);
+ #ifndef EVDI_HAVE_PLATFORM_REMOVE_VOID
+ 	return 0;

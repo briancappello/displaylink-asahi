@@ -83,14 +83,20 @@ Crucial insight from disassembling `DisplayLinkManager` (`0x24924b` and `0x254d2
   - `/sys/module/evdi/parameters/force_clflush` (`Y`/`N`, default `N`)
   - `/sys/module/evdi/parameters/asahi_cached_vmap` (`Y`/`N`, default `Y`, `CONFIG_ARM64`)
 
-### Fix 5: Cached `PAGE_KERNEL` `vmap` for Coherent Apple Silicon `asahi` PRIME DMA-BUFs (`asahi_cached_vmap=1`, aarch64)
-- On Fedora Asahi Linux, KWin exports AGX GPU scanout buffers (`owner=asahi`) into `evdi` via PRIME DMA-BUF. Upstream `evdi_gem_vmap()` routed `asahi` through `dma_buf_vmap_unlocked()` → `drm_gem_shmem` with `map_wc=1` (`pgprot_writecombine` = `MT_NORMAL_NC` non-cacheable on ARM64), slowing CPU reads to **~1.2 GB/s (~26 ms/frame)** vs **14.75–19.84 GB/s (1.7–2.25 ms/frame)** on cached M2 RAM.
-- Because Apple Silicon AGX GPUs share the hardware-coherent fabric/SLC (`dma-coherent`, read-only on `evdi`'s side), treating `"asahi"` like `"amdgpu"` in `evdi_drm_gem_object_use_import_attach()` maps the existing `obj->pages` via `vmap(obj->pages, page_count, 0, PAGE_KERNEL)`.
+### Fix 5: Cached `PAGE_KERNEL` `vmap` for Coherent Apple Silicon `asahi`/`aurora` PRIME DMA-BUFs (`asahi_cached_vmap=1`, aarch64)
+- On Fedora Asahi / Aurora Linux, KWin exports AGX GPU scanout buffers (`owner=asahi` on M1/M2 Asahi, or `owner=aurora`/`drm_aurora` on M3+ Aurora) into `evdi` via PRIME DMA-BUF. Upstream `evdi_gem_vmap()` routed them through `dma_buf_vmap_unlocked()` → `drm_gem_shmem` with `map_wc=1` (`pgprot_writecombine` = `MT_NORMAL_NC` non-cacheable on ARM64), slowing CPU reads to **~1.0–1.2 GB/s (~26–33 ms/frame)** vs **14.75–47.55 GB/s (0.7–2.25 ms/frame)** on cached Apple Silicon RAM.
+- Because Apple Silicon AGX GPUs share the hardware-coherent fabric/SLC (`dma-coherent`, read-only on `evdi`'s side), treating `"asahi"`, `"aurora"`, and `"drm_aurora"` like `"amdgpu"` in `evdi_drm_gem_object_use_import_attach()` maps the existing `obj->pages` via `vmap(obj->pages, page_count, 0, PAGE_KERNEL)`.
 - Added `bool vmap_from_import_attach` on `struct evdi_gem_object` so `evdi_gem_vunmap()` always matches how `evdi_gem_vmap()` mapped the BO even if `asahi_cached_vmap` is toggled at runtime.
 
 ### Fix 6: Cursor-Safe Tile Diffing When `cursor_events_enabled=false` (x86_64 + aarch64)
 - Empirical kprobe profiling (`scripts/diag-evdi-copy.sh`) on dual-4K DL-6xxx revealed that `DisplayLinkManager` leaves `cursor_events_enabled=false` on `card0` (Monitor 1) while enabling it on `card3` (Monitor 2), causing Monitor 1 to bypass `copy_primary_pixels_diff_tiles()` completely (`29.7 ms/frame` vs `2.65 ms/frame`).
 - Removed the `cursor_events_enabled` gate on `evdi_diff_tiles` and added atomic cursor overlay tracking (`evdi_blend_cursor_and_rect()` under `evdi_cursor_lock()`): when `!cursor_events_enabled`, any active software cursor is blended atomically right after the band-streaming primary copy, only the 1–4 tiles previously touched by a cursor on that `ubuf` slot are forced to re-copy clean primary pixels on reuse, and both old and new cursor rects are included in `dirty_masks` before `evdi_emit_dirty_rects()`.
+
+### Fix 7: Emit Unique `OF_FULLNAME=/evdi.<id>` for Multi-Monitor `libdrm` / KWin 6 Discovery (x86_64 + aarch64)
+- `evdi` registers synthetic platform devices (`evdi.0`, `evdi.1`, `evdi.2`, `evdi.3`) with no Device Tree `OF_FULLNAME` property in their `uevent`.
+- `libdrm`'s `drmParsePlatformBusInfo()` falls back to `DRIVER` (`"evdi"`) when `OF_FULLNAME` is absent, causing `drmGetDevices2()` to deduplicate all `evdi.*` cards into a single entry and **drop `card3`, `card4`, and `card5` completely**.
+- As a result, KWin 6's `GpuManager::updateCompatibilityMap()` failed with `Couldn't find any render device for /dev/dri/card3`, forcing secondary DisplayLink outputs off the zero-copy linear PRIME path onto `glReadPixels()` → Mesa software `ail_detile` (**83.98% of all `kwin_wayland` CPU** on M3 Max!).
+- Setting a lightweight `device_type.uevent` callback on each `evdi` platform device in `evdi_platform_dev.c` to emit `OF_FULLNAME=/%s` (`dev_name(dev)`) makes `drmGetDevices2()` report every `evdi` card distinctly, enabling zero-copy linear PRIME on **all** DisplayLink monitors and cutting `kwin_wayland` CPU by **10.3×** while more than doubling dual-4K FPS.
 
 ---
 
@@ -147,6 +153,22 @@ In the live A/B test at ~5.5 fps (`10–12 vol_cs/s`), `SourceEngine_00` remaine
 - **`find_vmap_area`**: **1.56% / 1.68% → `0.00%`** (eliminated).
 - **`evdi_hash_row_chunk`**: **11.08% (Blizzard) / 8.01% (Avalanche)** across **both 4K displays at full 59.0 fps** (~1.96 GB/s hashed).
 - Remaining **84.6%** of Blizzard cycles are purely closed-source `DisplayLinkManager` `SourceEngine_00` (`0x155e90` NEON diff loop), which rose from `25%×2 → 44%×2` solely because `evdi` stopped throttling dual-4K frame rate at 17 fps and unlocked full 30 fps on both displays. Total `evdi.ko` kernel CPU fell **6.3×** (`93.6% → 14.8%`) while delivering **1.74×** higher frame rate.
+
+### 4.3 aarch64 (Apple Silicon M3 Max — Measured on Fedora Asahi / Aurora Linux `7.4.0-aurora-t6034+`)
+
+**Host:** Apple MacBook Pro 14" M3 Max (`t6034-j514m`, 4E @ 2.57 GHz + 10P @ 4.06 GHz, 30-core G15C GPU via `aurora`, `PAGE_SIZE=16384`), Linux `7.4.0-aurora-t6034+` (Clang 23 + `evdi-linux-7.4-compat.patch`), KDE Plasma `kwin_wayland 6.8.4`, Mesa `27.0.0-21.fc45.aurora`, `displaylink 6.4.0-22` / `evdi 1.15.1`, driving two `3840x2160` DisplayLink displays (`card2-DVI-I-1` + `card3-DVI-I-2`).
+
+#### M3 Max 4K Hash Microbenchmark (`evdi_hash_row_chunk` vs. ARMv8 CRC32C)
+- **E-core (`cpu1`, 2.57 GHz):** `current_4lane_rol` = **1.91 ms/frame (`17.37 GB/s`)** vs `crc32c_4lane` `2.11 ms` / `xor_bw_ceiling` `1.97 ms` (100% memory-bandwidth saturated).
+- **P-core (`cpu0`, 4.06 GHz):** `current_4lane_rol` = **0.70 ms/frame (`47.55 GB/s`)** vs `crc32c_4lane` `0.70 ms` / `xor_bw_ceiling` `0.68 ms` (97% of raw read ceiling; 2.4× M2 Avalanche bandwidth).
+
+#### Progressive Optimization Results (Dual 4K Active Motion, E-core Scheduled)
+
+| Stage | Monitor 1 (`card2`) | Monitor 2 (`card3`) | `kwin_wayland` CPU | `DisplayLinkManager` `sys%` | Combined FPS | Key `perf` Finding |
+|---|---|---|---:|---:|---:|---|
+| **1. Before `"aurora"` match** | `owner=aurora`, `vmap_imp=1` (**31.65 ms**) | `owner=local`, `vmap_imp=0` (2.36 ms med) | 63.4% | 44.8% | 22.0 fps | `copy_primary_pixels` = **47.61%** (uncached `MT_NORMAL_NC`) |
+| **2. + `"aurora"` cached vmap (Fix 5)** | `owner=aurora`, `vmap_imp=0` (**7.45 ms**) | `owner=local`, `vmap_imp=0` (7.91 ms) | **78.4%** (`73.8%` user) | 27.6% | 26.7 fps | `kwin_wayland` = **83.98% `ail_detile`** (because `drmGetDevices2()` dropped `card3`) |
+| **3. + `OF_FULLNAME=/evdi.N` (Fix 7)** | `owner=aurora`, `vmap_imp=0` (**6.27 ms** avg / 5.26 ms med) | **`owner=aurora`, `vmap_imp=0`** (8.84 ms) | **7.6%** (`4.2%` user) — **10.3× lower!** | 38.2% (at 2.1× fps) | **56.3–62.0 fps** (**2.1–2.3× higher!**) | `copy_primary_pixels` = **9.73%**, `ail_detile` **eliminated**, `SourceEngine_00` = **52.37%** |
 
 ---
 

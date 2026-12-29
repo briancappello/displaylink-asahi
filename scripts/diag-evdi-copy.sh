@@ -93,6 +93,25 @@ tid_cores = collections.defaultdict(collections.Counter)
 
 line_re = re.compile(r"-(\d+)\s+\[(\d+)\]\s+\S+\s+([0-9.]+):\s+(\w+):\s+(.*)")
 
+# Classify P-core vs E-core dynamically via cpufreq max_freq (works on M1/M2/M3/M4,
+# e.g. M3 Max where CPU 0 and 5..13 are P-cores and 1..4 are E-cores).
+import glob
+cpu_max_freq = {}
+for p in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq"):
+    try:
+        m_cpu = re.search(r"/cpu(\d+)/", p)
+        if m_cpu:
+            cpu_max_freq[int(m_cpu.group(1))] = int(open(p).read().strip())
+    except Exception:
+        pass
+max_f = max(cpu_max_freq.values()) if cpu_max_freq else 0
+min_f = min(cpu_max_freq.values()) if cpu_max_freq else 0
+
+def core_kind(cpu):
+    if cpu in cpu_max_freq and max_f > min_f:
+        return "P" if cpu_max_freq[cpu] == max_f else "E"
+    return "P" if cpu >= 4 else "E"
+
 with open(trace_path, "r", errors="replace") as f:
     for line in f:
         m = line_re.search(line)
@@ -103,7 +122,7 @@ with open(trace_path, "r", errors="replace") as f:
         if ev == "evdi_cpp_in":
             tid_in_ts[tid] = ts_s
             tid_efbs[tid].add(kv.get("efb", "?"))
-            core = "P" if cpu >= 4 else "E"
+            core = core_kind(cpu)
             tid_cores[tid][f"{core}(cpu{cpu})"] += 1
             imp = kv.get("imp", "0x0")
             imported = imp != "0x0"

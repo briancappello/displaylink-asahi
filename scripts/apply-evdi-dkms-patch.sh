@@ -14,6 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PATCH_FILE="${REPO_DIR}/evdi-cpu-optimizations.patch"
+COMPAT_74_PATCH="${REPO_DIR}/evdi-linux-7.4-compat.patch"
 ACTION="apply"
 KVER="$(uname -r)"
 
@@ -53,7 +54,11 @@ fi
 if [[ "${ACTION}" != "reload" ]]; then
   log "Detected DKMS module: evdi/${EVDI_VER} (${SRC_DIR}) for kernel ${KVER}"
   STAMP_FILE="${SRC_DIR}/.evdi-cpu-optimizations.sha256"
-  PATCH_SHA="$(sha256sum "${PATCH_FILE}" | awk '{print $1}')"
+  if [[ -f "${COMPAT_74_PATCH}" ]]; then
+    PATCH_SHA="$(cat "${PATCH_FILE}" "${COMPAT_74_PATCH}" | sha256sum | awk '{print $1}')"
+  else
+    PATCH_SHA="$(sha256sum "${PATCH_FILE}" | awk '{print $1}')"
+  fi
   NEED_BUILD=1
 
   if [[ "${ACTION}" == "apply" ]]; then
@@ -76,6 +81,10 @@ if [[ "${ACTION}" != "reload" ]]; then
       rm -rf "${SRC_DIR}"
       cp -a "${BACKUP_DIR}" "${SRC_DIR}"
       (cd "${SRC_DIR}" && patch --batch --no-backup-if-mismatch -p2 < "${PATCH_FILE}")
+      if [[ -f "${COMPAT_74_PATCH}" ]] && grep -q "drm/drm_fb_helper.h" "${SRC_DIR}/evdi_drm_drv.h" 2>/dev/null; then
+        log "Applying Linux 7.4 compatibility patch (${COMPAT_74_PATCH})..."
+        (cd "${SRC_DIR}" && patch --batch --no-backup-if-mismatch -p2 < "${COMPAT_74_PATCH}")
+      fi
       echo "${PATCH_SHA}" > "${STAMP_FILE}"
     fi
   else
