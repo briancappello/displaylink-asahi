@@ -4,7 +4,7 @@
 
 DAEMON_VERSION := 6.4.0-22
 VERSION        := 1.15.1
-RELEASE        := 2
+RELEASE        := 6
 
 #
 # Dependencies
@@ -22,8 +22,10 @@ EVDI_MAIN_REPO     := https://github.com/DisplayLink/evdi.git
 EVDI_MAIN_BASE_DIR := /var/tmp
 EVDI_MAIN          := $(EVDI_MAIN_BASE_DIR)/evdi-$(VERSION)
 
-BUILD_DEPS := $(DAEMON_PKG) $(SPEC_FILE)
-BUILD_DEPS_GITHUB_EVDI := $(DAEMON_PKG) $(EVDI_PKG) $(SPEC_FILE)
+PATCH_DEPS := evdi-cpu-optimizations.patch evdi-linux-7.4-compat.patch displaylink-driver.service displaylink-sleep-extractor.sh displaylink-udev-extractor.sh displaylink-udev-script.patch
+BUILD_DEPS := $(DAEMON_PKG) $(SPEC_FILE) $(PATCH_DEPS)
+BUILD_DEPS_GITHUB_EVDI := $(DAEMON_PKG) $(EVDI_PKG) $(SPEC_FILE) $(PATCH_DEPS)
+HAS_DNF := $(shell command -v dnf >/dev/null 2>&1 && echo 1 || echo 0)
 
 #
 # Targets
@@ -36,8 +38,8 @@ TARGETS    := $(RPM) $(SRPM)
 
 # Use release found on GitHub instead of what comes in the
 # Displaylink download
-RPM_GITHUB_EVDI  := $(ARCH)/displaylink-$(VERSION)-$(RELEASE)-github_evdi.$(ARCH).rpm
-SRPM_GITHUB_EVDI := displaylink-$(VERSION)-$(RELEASE)-github_evdi.src.rpm
+RPM_GITHUB_EVDI  := $(ARCH)/displaylink-$(VERSION)-$(RELEASE).github_evdi.$(ARCH).rpm
+SRPM_GITHUB_EVDI := displaylink-$(VERSION)-$(RELEASE).github_evdi.src.rpm
 
 TARGETS_GITHUB_EVDI := $(RPM_GITHUB_EVDI) $(SRPM_GITHUB_EVDI)
 
@@ -68,7 +70,7 @@ endef
 # PHONY targets
 #
 
-.PHONY: all github rpm srpm rpm-github srpm-github devel main rawhide clean clean-rawhide clean-mainline clean-all versions
+.PHONY: all github rpm srpm rpm-github srpm-github devel main rawhide clean clean-rawhide clean-mainline clean-all versions install
 
 all: $(TARGETS)
 
@@ -82,6 +84,14 @@ srpm: $(RPM)
 rpm-github: $(RPM_GITHUB_EVDI)
 
 srpm-github: $(SRPM_GITHUB_EVDI)
+
+ifeq ($(HAS_DNF),1)
+install: rpm-github
+	sudo dnf install $(RPM_GITHUB_EVDI)
+else
+install:
+	sudo ./scripts/apply-evdi-dkms-patch.sh
+endif
 
 # Pull latest code from main branch
 devel: main
@@ -124,12 +134,40 @@ versions:
 $(EVDI_MAIN):
 	git clone --depth 1 -b $(EVDI_MAIN_BRANCH) $(EVDI_MAIN_REPO) $(EVDI_MAIN)
 
+define fetch_source
+	@set -e; \
+	for attempt in 1 2 3 4 5; do \
+		rm -f "$@.tmp"; \
+		if command -v curl >/dev/null 2>&1; then \
+			curl -fsSL --connect-timeout 30 --max-time 180 -o "$@.tmp" "$(1)" || true; \
+		else \
+			wget --no-verbose --timeout=30 --tries=1 -O "$@.tmp" "$(1)" || true; \
+		fi; \
+		if [ -s "$@.tmp" ]; then \
+			if grep -qF "($@)" sources 2>/dev/null; then \
+				if grep -F "($@)" sources | sed "s|($@)|($@.tmp)|" | sha512sum -c --status -; then \
+					mv "$@.tmp" "$@"; \
+					exit 0; \
+				fi; \
+				echo "Checksum mismatch for $@ (attempt $$attempt/5), retrying..." >&2; \
+			else \
+				mv "$@.tmp" "$@"; \
+				exit 0; \
+			fi; \
+		else \
+			echo "Download failed or empty for $@ (attempt $$attempt/5), retrying..." >&2; \
+		fi; \
+		sleep 5; \
+	done; \
+	rm -f "$@.tmp"; \
+	echo "ERROR: Failed to download $@ after 5 attempts" >&2; \
+	exit 1
+endef
+
 $(DAEMON_PKG):
-	wget --no-verbose -O $(DAEMON_PKG) \
-		"https://www.synaptics.com/sites/default/files/exe_files/2026-10/DisplayLink USB Graphics Software for Ubuntu6.4-EXE.zip"
+	$(call fetch_source,https://www.synaptics.com/sites/default/files/exe_files/2026-10/DisplayLink%20USB%20Graphics%20Software%20for%20Ubuntu6.4-EXE.zip)
 $(EVDI_PKG):
-	wget --no-verbose -O v$(VERSION).tar.gz \
-		https://github.com/DisplayLink/evdi/archive/v$(VERSION).tar.gz
+	$(call fetch_source,https://github.com/DisplayLink/evdi/archive/v$(VERSION).tar.gz)
 
 BUILD_DEFINES =                                                     \
     --define "_topdir `pwd`"                                        \

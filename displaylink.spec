@@ -1,6 +1,6 @@
 %{!?_daemon_version:%global _daemon_version 6.4.0-22}
 %{!?_version:%global _version 1.15.1}
-%{!?_release:%global _release 2}
+%{!?_release:%global _release 6}
 
 # Disable RPATH since DisplayLinkManager contains this.
 # Fedora 35 enforces this check and will stop rpmbuild from
@@ -41,6 +41,8 @@ Source8:  displaylink-udev-extractor.sh
 Source9:  evdi.conf
 
 Patch0:   displaylink-udev-script.patch
+Patch1:   evdi-cpu-optimizations.patch
+Patch2:   evdi-linux-7.4-compat.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  libdrm-devel
@@ -100,7 +102,8 @@ cd evdi-%{version}
 
 %if !0%{?_rawhide}
 # Add any patches here
-
+patch --no-backup-if-mismatch -p1 < %{PATCH1}
+patch --no-backup-if-mismatch -p1 < %{PATCH2}
 %endif
 
 sed -i 's/\r//' README.md
@@ -175,7 +178,7 @@ chmod +x %{buildroot}%{_prefix}/lib/systemd/system-sleep/displaylink.sh
 bash %{SOURCE8} udev-installer.sh > %{buildroot}%{_libexecdir}/%{name}/udev.sh
 pushd %{buildroot}%{_libexecdir}/%{name}
 chmod +x udev.sh
-patch -p1 < %{PATCH0}
+patch --no-backup-if-mismatch -p1 < %{PATCH0}
 popd
 
 %post
@@ -282,6 +285,36 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
+* Mon Dec 28 2026 Brian Cappello <briancappello@gmail.com> 1.15.1-6
+- Enable band-streaming tile diffing (diff_tiles=1) even when
+  cursor_events_enabled=false (e.g. DisplayLinkManager on card0 in dual-4K
+  setups), atomically blending software cursors and invalidating only the
+  1-4 cursor tiles per frame (~10x faster on card0: 29.7ms -> ~2.6ms)
+
+* Mon Dec 28 2026 Brian Cappello <briancappello@gmail.com> 1.15.1-5
+- Use cached PAGE_KERNEL vmap for coherent Apple Silicon asahi PRIME DMA-BUFs
+  (toggleable via asahi_cached_vmap=1, default Y), eliminating ~10x slowdown
+  from non-cacheable write-combine reads (26.9ms -> ~2.6ms per 4K frame)
+
+* Sun Dec 27 2026 Brian Cappello <briancappello@gmail.com> 1.15.1-4
+- Add cross-platform evdi-cpu-optimizations.patch:
+  - Skip unnecessary x86 drm_clflush_virt_range() on local non-imported dumb buffers
+  - Coalesce contiguous full-width scanlines into a single copy_to_user()
+    (eliminates per-scanline find_vmap_area / vmap_area_lock contention)
+  - Fix copy_primary_pixels_on_xe() to respect dirty_rects and reuse a
+    persistent staging buffer instead of per-frame vmalloc/vfree
+  - Add band-streaming tile diffing (diff_tiles=1) to skip unchanged tiles and
+    narrow dirty_rects returned to DisplayLinkManager
+
+* Sun Dec 27 2026 Brian Cappello <briancappello@gmail.com> 1.15.1-3
+- Rebase Asahi sleep/resume fixes onto upstream 6.4.0-22 / evdi 1.15.1-2:
+  - Keep custom systemd-sleep hook (direct systemctl stop/start + udev trigger
+    with /run/displaylink-suspending guard instead of PmMessagesPort IPC)
+  - Keep DefaultDependencies=no and KillSignal=SIGKILL in displaylink-driver.service
+  - Keep /run/displaylink-suspending guard in udev.sh stop_service(), deferring
+    to upstream displaylink-udev-script.patch for exit/find fixes
+  - Drop fix-arm64-build.patch and el9-support-update.patch (now upstream)
+
 * Thu Oct 15 2026 Michael L. Young <elgueromexicano@gmail.com> 1.15.1-2
 - Update to DisplayLink package 6.4
 - Update udev rules to match upstream
